@@ -1,0 +1,1156 @@
+#!/usr/bin/env python3
+"""
+dyno.py - PC side of the RC shock dyno (pairs with shock_dyno_v2.ino).
+
+Needs:  pip install pyserial numpy matplotlib
+
+Typical session
+    python dyno.py info                     check the link and the ADC
+    python dyno.py monitor                  live force readout (press on the cell)
+    python dyno.py calibrate                tare + known weights -> counts per newton
+    python dyno.py phase                    find where full extension is (run once per setup)
+    python dyno.py run --name b71_front_35wt
+    python dyno.py analyze runs/<folder>    redo the math on a saved run
+
+    python dyno.py predict --piston 4,1.4,400   rough expected damping (holes, mm, cSt)
+
+Add --sim before the command to try everything without hardware
+(--sim = today's HX711 setup, --sim-ads1220 = the upgrade).
+
+Conventions
+    x   shaft travel from full extension, positive = compressed
+    v   shaft speed, positive = compression
+    F   force on the load cell, positive = shock pushing back against compression
+"""
+
+import argparse
+import csv
+import json
+import math
+import os
+import sys
+import time
+
+import numpy as np
+
+G = 9.80665
+NSM_PER_LBSIN = 175.126835          # 1 lbf*s/in in N*s/m
+N_PER_LBF = 4.4482216
+M_PER_IN = 0.0254
+
+FL_HOMED, FL_NOINDEX, FL_DROPPED, FL_HOSTLOST, FL_ATSPEED, FL_REVERSE = 1, 2, 4, 8, 16, 32
+ADC_FULL_SCALE = 2 ** 23
+
+DEFAULT_CONFIG = {
+    "port": None,                   # e.g. "COM5" or "/dev/ttyUSB0"; None = auto-pick
+    "baud": 500000,
+    "crank_radius_mm": 5.0,         # cam offset = half the total stroke. MEASURE THIS.
+    "counts_per_newton": None,      # set by `calibrate` (signed)
+    "tare_counts": 0.0,             # set by `calibrate`
+    "index_offset_deg": 0.0,        # set by `phase`: crank angle of full extension
+    "adc_latency_ms": None,         # None = automatic from the ADC type (see adc_latency_s)
+    "slip_tolerance_steps": 16,     # index error that counts as a skipped step
+    "thermistor": False,            # True if a 10k NTC divider is on A0
+    "thermistor_beta": 3950.0,
+    "thermistor_r0": 10000.0,
+    "thermistor_rseries": 10000.0,
+}
+
+# peak shaft speeds, m/s. The HX711 is too slow for the upper range.
+DEFAULT_SPEEDS = {"ads1220": "0.02,0.05,0.10,0.15,0.20,0.30,0.40,0.50",
+                  "hx711": "0.02,0.04,0.06,0.08,0.10,0.15,0.20"}
+
+
+def adc_latency_s(cfg):
+    """How far behind real time a force sample is when it arrives.
+    ADS1220: half of one conversion. HX711: its digital filter needs 4
+    output periods to settle, so the delay is taken as 1.75 periods
+    (an estimate, not a datasheet number)."""
+    if cfg.get("adc_latency_ms") is not None:
+        return cfg["adc_latency_ms"] / 1000.0
+    sps = float(cfg.get("_adc_sps") or 1000.0)
+    return (1.75 if cfg.get("_adc_type") == "hx711" else 0.5) / sps
+
+
+def desync(rps, sps):
+    """Nudge the crank speed so ADC samples do not land on the same crank
+    angles every revolution (matters for the slow HX711)."""
+    for _ in range(6):
+        ratio = sps / rps
+        if all(abs(ratio * k - round(ratio * k)) > 0.04 for k in (1, 2, 3)):
+            break
+        rps *= 1.031
+    return rps
+
+
+class DynoError(RuntimeError):
+    pass
+
+
+# ----------------------------------------------------------------------------
+# Config
+# ----------------------------------------------------------------------------
+
+def load_config(path):
+    cfg = dict(DEFAULT_CONFIG)
+    if os.path.exists(path):
+        with open(path) as f:
+            cfg.update(json.load(f))
+    return cfg
+
+
+def save_config(cfg, path):
+    with open(path, "w") as f:
+        json.dump(cfg, f, indent=2)
+    print(f"Saved {path}")
+
+
+# ----------------------------------------------------------------------------
+# Serial link (real)
+# ----------------------------------------------------------------------------
+
+class SerialLink:
+    def __init__(self, port, baud):
+        import serial
+        import serial.tools.list_ports
+        if port is None:
+            ports = [p.device for p in serial.tools.list_ports.comports()]
+            if len(ports) != 1:
+                raise DynoError(f"Set the port with --port. Ports found: {ports or 'none'}")
+            port = ports[0]
+        self.ser = serial.Serial(port, baud, timeout=0.05)
+        time.sleep(2.0)                      # the Nano resets when the port opens
+        self.ser.reset_input_buffer()
+        self.realtime = True
+
+    def write(self, data):
+        self.ser.write(data)
+
+    def read(self):
+        return self.ser.read(self.ser.in_waiting or 1)
+
+    def close(self):
+        self.ser.close()
+
+
+# ----------------------------------------------------------------------------
+# Simulated dyno (for testing the whole chain without hardware)
+# ----------------------------------------------------------------------------
+
+class SimLink:
+    """Speaks the firmware protocol and makes up data from a known shock."""
+
+    def __init__(self, truth=None, seed=1, adc="hx711"):
+        t = {
+            "spr": 1600, "sps_nominal": 1000, "adc_clock_error": 0.012,
+            "adc": "ads1220", "idx": 1, "filter_s": 0.001,
+            "radius_m": 0.005, "index_offset_deg": 37.0,
+            "c_comp": 32.0, "c_reb": 46.0,        # N*s/m
+            "f_static": 1.2, "k_gas": 40.0,       # N, N/m
+            "friction": 0.35,                     # N
+            "counts_per_newton": 21900.0, "tare": 12345.0,
+            "noise_counts": 120.0, "latency_s": 0.0005,
+            "slip_above_rps": None,               # set a number to fake skipped steps
+            "max_rps": 12.5, "min_rps": 0.1526, "accel": 6.0,
+        }
+        if adc == "hx711":      # today's hardware: slow ADC, no index sensor
+            t.update({"adc": "hx711", "sps_nominal": 80, "adc_clock_error": 0.03, "idx": 0,
+                      "latency_s": 0.022, "filter_s": 0.025, "counts_per_newton": 1500.0,
+                      "noise_counts": 40.0})
+        if truth:
+            t.update(truth)
+        self.t = t
+        self.rng = np.random.default_rng(seed)
+        self.out = bytearray()
+        self.line = b""
+        self.time = 0.0
+        self.steps = 0.0            # commanded step position (float)
+        self.slip = 0.0             # steps the rotor has fallen behind
+        self.rps = 0.0
+        self.target = 0.0
+        self.dir = 1
+        self.streaming = False
+        self.homed = False
+        self.idx_err = 0
+        self.seq = 0
+        self.flags_sticky = 0
+        self.realtime = False
+
+    # shock model -------------------------------------------------------
+    def force(self, mech_steps, omega):
+        t = self.t
+        phi0 = 2 * math.pi * mech_steps / t["spr"] - math.radians(t["index_offset_deg"])
+        total = 0.0
+        for k in (-0.4, -0.2, 0.0, 0.2, 0.4):      # the ADC filter averages over a window
+            phi = phi0 - omega * (t["latency_s"] + k * t["filter_s"])
+            x = t["radius_m"] * (1 - math.cos(phi))
+            v = t["radius_m"] * omega * math.sin(phi)
+            damp = t["c_comp"] * v if v > 0 else t["c_reb"] * v
+            total += t["f_static"] + t["k_gas"] * x + damp + t["friction"] * math.tanh(v / 0.002)
+        return total / 5
+
+    def counts(self, omega):
+        t = self.t
+        c = t["tare"] + t["counts_per_newton"] * self.force(self.steps - self.slip, omega)
+        c += self.rng.normal(0, t["noise_counts"])
+        return int(max(-ADC_FULL_SCALE, min(ADC_FULL_SCALE - 1, round(c))))
+
+    # protocol ----------------------------------------------------------
+    def write(self, data):
+        self.line += data
+        while b"\n" in self.line:
+            ln, self.line = self.line.split(b"\n", 1)
+            self._command(ln.decode().strip())
+
+    def _say(self, text):
+        if not self.streaming:
+            self.out += (text + "\r\n").encode()
+
+    def _command(self, ln):
+        t = self.t
+        if not ln:
+            return
+        c = ln[0]
+        if c == "?":
+            self._say(f"DYNO2 spr={t['spr']} idx={t['idx']} sps={t['sps_nominal']} "
+                      f"maxrps={t['max_rps']:.3f} minrps={t['min_rps']:.4f} adc=1 type={t['adc']}")
+        elif c == "G":
+            self._say("REG 0E C4 C0 00")
+        elif c == "H":
+            self.steps = 0.0
+            self.slip = 0.0
+            self.idx_err = 0
+            self.homed = True
+            self._say("HOMED" if t["idx"] else "HOMED MANUAL")
+        elif c == "D":
+            self.dir = -1 if ln[1:2] == "0" else 1
+            self._say("OK")
+        elif c == "V":
+            v = max(0.0, float(ln[1:]))
+            if v > 0:
+                v = min(max(v, t["min_rps"]), t["max_rps"])
+            self.target = v
+            self._say("OK")
+        elif c == "S":
+            if ln[1:2] == "1":
+                self.streaming = True
+                self.flags_sticky = 0
+            else:
+                self.streaming = False
+                self._say("OK")
+        elif c == "R":
+            vals = [self.counts(0.0) for _ in range(128)]
+            self._say(f"RAW {int(np.mean(vals))} {min(vals)} {max(vals)}")
+        elif c == "C":
+            self._say("TEMP 512")
+        elif c in "EX":
+            if c == "X" or ln[1:2] == "0":
+                self.rps = self.target = 0.0
+                self.homed = False
+            self._say("OK")
+        elif c == "P":
+            self._say("STAT sim")
+
+    def _advance(self, n):
+        t = self.t
+        dt = 1.0 / (t["sps_nominal"] * (1 + t["adc_clock_error"]))
+        spr = t["spr"]
+        for _ in range(n):
+            if self.rps != self.target:
+                step = t["accel"] * dt
+                if self.rps < self.target:
+                    self.rps = min(self.target, max(self.rps, t["min_rps"]) + step)
+                else:
+                    self.rps = max(self.target, self.rps - step)
+                    if self.target == 0 and self.rps < t["min_rps"]:
+                        self.rps = 0.0
+            before = self.steps - self.slip
+            self.steps += self.dir * self.rps * spr * dt
+            if t["slip_above_rps"] and self.rps > t["slip_above_rps"]:
+                self.slip += 32 * self.rps * dt          # lose 4 full steps per rev
+            after = self.steps - self.slip
+            if t["idx"] and self.dir > 0 and math.floor(after / spr) != math.floor(before / spr):
+                e = int(self.steps) % spr                 # rotor passed the index sensor
+                if e > spr // 2:
+                    e -= spr
+                self.idx_err = max(-127, min(127, e))
+            self.time += dt
+            if not self.streaming:
+                continue
+            omega = 2 * math.pi * self.rps * self.dir
+            adc = self.counts(omega) & 0xFFFFFF
+            pos = int(math.floor(self.steps)) % spr
+            t16 = int(self.time / 4e-6) & 0xFFFF
+            fl = self.flags_sticky
+            if self.homed:
+                fl |= FL_HOMED
+            if self.rps > 0 and self.rps == self.target:
+                fl |= FL_ATSPEED
+            if self.dir < 0:
+                fl |= FL_REVERSE
+            pk = bytearray([0xA5, self.seq, t16 & 0xFF, t16 >> 8, pos & 0xFF, pos >> 8,
+                            (adc >> 16) & 0xFF, (adc >> 8) & 0xFF, adc & 0xFF,
+                            self.idx_err & 0xFF, fl, 0])
+            x = 0
+            for b in pk[1:11]:
+                x ^= b
+            pk[11] = x
+            self.out += pk
+            self.seq = (self.seq + 1) & 0xFF
+
+    def read(self):
+        if not self.out and (self.streaming or self.rps > 0 or self.target > 0):
+            self._advance(250)
+        data = bytes(self.out)
+        self.out.clear()
+        return data
+
+    def close(self):
+        pass
+
+
+# ----------------------------------------------------------------------------
+# Dyno: commands + packet stream
+# ----------------------------------------------------------------------------
+
+class Dyno:
+    def __init__(self, link):
+        self.link = link
+        self.buf = bytearray()
+        self.bad_bytes = 0
+        self.last_keepalive = time.time()
+        self.info = {}
+
+    # --- text commands (stream off) ---
+    def cmd(self, text, expect, timeout=3.0):
+        self.link.write((text + "\n").encode())
+        t0 = time.time()
+        acc = b""
+        while time.time() - t0 < timeout:
+            acc += self.link.read()
+            while b"\n" in acc:
+                ln, acc = acc.split(b"\n", 1)
+                s = ln.decode(errors="replace").strip()
+                if s.startswith("ERR") or "ERR" in s[:10]:
+                    raise DynoError(f"Dyno says: {s}")
+                if s.startswith(expect):
+                    return s
+        raise DynoError(f"No answer to '{text}'. Check the port, baud rate and that the firmware is loaded.")
+
+    def identify(self):
+        s = self.cmd("?", "DYNO2", timeout=4.0)
+        info = {}
+        for part in s.split()[1:]:
+            k, v = part.split("=")
+            info[k] = v if k == "type" else float(v)
+        info["spr"] = int(info["spr"])
+        info.setdefault("type", "ads1220")
+        self.info = info
+        if not info.get("adc"):
+            raise DynoError("The load cell ADC is not answering. Check its power and data wiring.")
+        return info
+
+    def raw(self, repeats=4):
+        vals, lo, hi = [], [], []
+        for _ in range(repeats):
+            p = self.cmd("R", "RAW").split()
+            vals.append(float(p[1]))
+            lo.append(float(p[2]))
+            hi.append(float(p[3]))
+        return float(np.mean(vals)), min(lo), max(hi)
+
+    def home(self):
+        return self.cmd("H", "HOMED", timeout=20.0)
+
+    def temperature(self, cfg):
+        if not cfg.get("thermistor"):
+            return None
+        adc = float(self.cmd("C", "TEMP").split()[1])
+        if adc <= 0 or adc >= 1023:
+            return None
+        r = cfg["thermistor_rseries"] * adc / (1023.0 - adc)
+        inv = 1 / 298.15 + math.log(r / cfg["thermistor_r0"]) / cfg["thermistor_beta"]
+        return 1 / inv - 273.15
+
+    # --- streaming ---
+    def stream_on(self):
+        self.buf.clear()
+        self.link.write(b"S1\n")
+
+    def stream_off(self):
+        self.link.write(b"S0\n")
+        t0 = time.time()
+        acc = b""
+        while time.time() - t0 < 3.0:
+            acc += self.link.read()
+            if acc.endswith(b"OK\r\n"):
+                break
+        self.buf.clear()
+
+    def send(self, text):
+        self.link.write((text + "\n").encode())
+
+    def keepalive(self):
+        if time.time() - self.last_keepalive > 0.4:
+            self.link.write(b"K\n")
+            self.last_keepalive = time.time()
+
+    def packets(self):
+        """Read what has arrived. Returns an (n, 6) int array:
+        seq, t16, pos, adc, idxerr, flags."""
+        self.keepalive()
+        self.buf += self.link.read()
+        b = self.buf
+        n = len(b)
+        i = 0
+        good = []
+        while True:
+            j = b.find(b"\xa5", i)
+            if j < 0:
+                i = n
+                break
+            i = j
+            if n - i < 12:
+                break
+            x = 0
+            for k in b[i + 1:i + 11]:
+                x ^= k
+            if x != b[i + 11]:
+                i += 1
+                self.bad_bytes += 1
+                continue
+            good.append(bytes(b[i:i + 12]))
+            i += 12
+        del b[:i]
+        if not good:
+            return np.zeros((0, 6), dtype=np.int64)
+        a = np.frombuffer(b"".join(good), dtype=np.uint8).reshape(-1, 12).astype(np.int64)
+        adc = (a[:, 6] << 16) | (a[:, 7] << 8) | a[:, 8]
+        adc = np.where(adc >= 0x800000, adc - 0x1000000, adc)
+        idx = np.where(a[:, 9] >= 128, a[:, 9] - 256, a[:, 9])
+        return np.column_stack([a[:, 1], a[:, 2] | (a[:, 3] << 8), a[:, 4] | (a[:, 5] << 8),
+                                adc, idx, a[:, 10]])
+
+    def check(self, pk, cfg, forward=True):
+        """Stop the test if the data says something is wrong."""
+        if len(pk) == 0:
+            return
+        fl = int(np.bitwise_or.reduce(pk[:, 5]))
+        if fl & FL_HOSTLOST:
+            raise DynoError("The dyno stopped itself: it lost contact with the PC.")
+        if fl & FL_NOINDEX:
+            raise DynoError("Index pulses stopped. The motor stalled or the index sensor failed.")
+        if forward and self.info.get("idx"):
+            worst = int(np.max(np.abs(pk[:, 4])))
+            if worst > cfg["slip_tolerance_steps"]:
+                raise DynoError(f"The motor skipped steps (index error {worst} steps). "
+                                "Lower the top speed, raise motor current, or use SpreadCycle.")
+        if np.max(np.abs(pk[:, 3])) > 0.98 * ADC_FULL_SCALE:
+            raise DynoError("Load cell reading is at the ADC limit. Check wiring or overload.")
+
+    def record_stage(self, rps, n_cycles, settle_cycles, cfg, forward=True):
+        """Go to a crank speed, let it settle, record n_cycles revolutions."""
+        spr = self.info["spr"]
+        self.send(f"V{rps:.4f}")
+        skip = 150                       # packets already in the pipe still carry the old speed
+        steady = 0
+        phase = "ramp"
+        revs = 0.0
+        last_pos = None
+        keep = []
+        dropped = False
+        idle_since = time.time()
+        while True:
+            pk = self.packets()
+            if len(pk) == 0:
+                if self.link.realtime and time.time() - idle_since > 3.0:
+                    raise DynoError("No data from the dyno for 3 s.")
+                continue
+            idle_since = time.time()
+            self.check(pk, cfg, forward)
+            if np.any(pk[:, 5] & FL_DROPPED):
+                dropped = True
+            for row in pk:
+                if skip > 0:
+                    skip -= 1
+                    continue
+                pos = int(row[2])
+                if phase == "ramp":
+                    steady = steady + 1 if (row[5] & FL_ATSPEED) else 0
+                    if steady >= 25:
+                        phase = "settle"
+                        last_pos = pos
+                        revs = 0.0
+                    continue
+                d = (pos - last_pos + spr // 2) % spr - spr // 2
+                last_pos = pos
+                revs += abs(d) / spr
+                if phase == "settle":
+                    if revs >= settle_cycles:
+                        phase = "record"
+                        revs = 0.0
+                    continue
+                keep.append(row)
+                if revs >= n_cycles:
+                    return np.array(keep, dtype=np.int64), dropped
+
+    def stop_motor(self, cfg):
+        """Ramp to zero and wait until the crank is still."""
+        self.send("V0")
+        still = 0
+        last = None
+        t0 = time.time()
+        while still < 300:
+            pk = self.packets()
+            if len(pk) == 0:
+                if self.link.realtime and time.time() - t0 > 15:
+                    break
+                continue
+            for row in pk:
+                still = still + 1 if row[2] == last else 0
+                last = row[2]
+
+    def abort(self):
+        try:
+            self.link.write(b"X\n")
+            time.sleep(0.05 if self.link.realtime else 0)
+            self.link.write(b"S0\n")
+        except Exception:
+            pass
+
+
+# ----------------------------------------------------------------------------
+# Math
+# ----------------------------------------------------------------------------
+
+def unwrap_stage(rows, spr):
+    """rows: (n,6) packets -> time [s], crank angle in the step frame [rad], counts."""
+    t16 = rows[:, 1]
+    dt = np.diff(t16) % 65536
+    t = np.concatenate([[0.0], np.cumsum(dt)]) * 4e-6
+    pos = rows[:, 2]
+    d = (np.diff(pos) + spr // 2) % spr - spr // 2
+    steps = np.concatenate([[pos[0]], pos[0] + np.cumsum(d)]).astype(float)
+    theta = 2 * np.pi * steps / spr
+    return t, theta, rows[:, 3].astype(float)
+
+
+def stage_signals(rows, spr, cfg, index_offset_deg=None):
+    """Crank angle from full extension, travel, speed and force for one stage."""
+    if cfg.get("counts_per_newton") in (None, 0):
+        raise DynoError("Not calibrated yet. Run: python dyno.py calibrate")
+    t, theta_s, counts = unwrap_stage(rows, spr)
+    omega, intercept = np.polyfit(t, theta_s, 1)        # the crank turns at constant speed
+    resid_deg = float(np.degrees(np.std(theta_s - (omega * t + intercept))))
+    off = cfg["index_offset_deg"] if index_offset_deg is None else index_offset_deg
+    theta = omega * (t - adc_latency_s(cfg)) + intercept - math.radians(off)
+    r = cfg["crank_radius_mm"] / 1000.0
+    x = r * (1 - np.cos(theta))
+    v = r * omega * np.sin(theta)
+    force = (counts - cfg["tare_counts"]) / cfg["counts_per_newton"]
+    return {"t": t, "theta": theta, "x": x, "v": v, "F": force,
+            "omega": float(omega), "resid_deg": resid_deg}
+
+
+def binned_loop(theta, values, nbins=72):
+    phi = np.mod(theta, 2 * np.pi)
+    idx = np.minimum((phi / (2 * np.pi) * nbins).astype(int), nbins - 1)
+    sums = np.bincount(idx, weights=values, minlength=nbins)
+    cnt = np.bincount(idx, minlength=nbins)
+    centers = (np.arange(nbins) + 0.5) * 2 * np.pi / nbins
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mean = sums / cnt
+    return centers, mean, cnt
+
+
+def peak_pick(sig, window_deg=6.0):
+    """Force at four crank angles.
+    comp (90 deg) and reb (270 deg): peak shaft speed, shaft at mid stroke.
+    ext (0 deg) and cmp_end (180 deg): shaft stopped at each end of the stroke.
+    The average of the two end readings is the static force at mid stroke for
+    THIS speed, so slow load cell drift between speeds drops out."""
+    out = {}
+    cyc = np.floor(sig["theta"] / (2 * np.pi))
+    phi = np.mod(sig["theta"], 2 * np.pi)
+    w = math.radians(window_deg)
+    for name, centre in (("comp", np.pi / 2), ("reb", 3 * np.pi / 2), ("ext", 0.0), ("cmp_end", np.pi)):
+        d = np.abs(np.angle(np.exp(1j * (phi - centre))))
+        m = d < w
+        if np.sum(m) < 3:
+            raise DynoError("Too few samples near a key crank angle. Record more cycles "
+                            "or change the speed slightly.")
+        per_cycle = [np.mean(sig["F"][m & (cyc == c)]) for c in np.unique(cyc[m])]
+        out[name] = {"v": float(np.mean(sig["v"][m])), "F": float(np.mean(sig["F"][m])),
+                     "F_std": float(np.std(per_cycle)) if len(per_cycle) > 1 else 0.0,
+                     "samples": int(np.sum(m))}
+    out["static"] = 0.5 * (out["ext"]["F"] + out["cmp_end"]["F"])
+    return out
+
+
+def linear_fit(v, f):
+    v, f = np.asarray(v, float), np.asarray(f, float)
+    if len(v) >= 2:
+        c, a = np.polyfit(v, f, 1)
+        return float(c), float(a)
+    return float(f[0] / v[0]), 0.0
+
+
+def analyze(stages, spr, cfg, fit_max=None):
+    """stages: list of (target_rps, rows). Returns the results dictionary."""
+    res = {"stages": [], "warnings": []}
+    r = cfg["crank_radius_mm"] / 1000.0
+    for rps, rows in stages:
+        sig = stage_signals(rows, spr, cfg)
+        pp = peak_pick(sig)
+        centers, f_mean, cnt = binned_loop(sig["theta"], sig["F"])
+        res["stages"].append({
+            "target_rps": rps, "rps": sig["omega"] / (2 * np.pi),
+            "v_peak": abs(r * sig["omega"]), "comp": pp["comp"], "reb": pp["reb"],
+            "static_N": pp["static"], "angle_resid_deg": sig["resid_deg"],
+            "loop_theta_deg": np.degrees(centers).tolist(),
+            "loop_x_mm": (1000 * r * (1 - np.cos(centers))).tolist(),
+            "loop_v": (r * sig["omega"] * np.sin(centers)).tolist(),
+            "loop_F": [None if not np.isfinite(q) else float(q) for q in f_mean],
+            "work_J_per_cycle": float(np.nansum(f_mean * r * np.sin(centers)) * 2 * np.pi / len(centers)),
+        })
+    st = res["stages"]
+    static = np.array([s["static_N"] for s in st])
+    vc = np.array([s["comp"]["v"] for s in st])
+    fc = np.array([s["comp"]["F"] for s in st]) - static      # damping force, compression
+    vr = np.array([s["reb"]["v"] for s in st])
+    fr = np.array([s["reb"]["F"] for s in st]) - static       # damping force, rebound
+    use = np.ones(len(st), bool) if fit_max is None else (np.abs(vc) <= fit_max + 1e-9)
+    if not np.any(use):
+        use[:] = True
+    c_comp, a_comp = linear_fit(vc[use], fc[use])
+    c_reb, a_reb = linear_fit(vr[use], fr[use])
+    res.update({
+        "c_comp_Nsm": c_comp, "c_reb_Nsm": c_reb,
+        "c_comp_lbsin": c_comp / NSM_PER_LBSIN, "c_reb_lbsin": c_reb / NSM_PER_LBSIN,
+        "static_force_N": float(np.mean(static)),
+        "static_drift_N": float(np.max(static) - np.min(static)),
+        "friction_N": 0.5 * (a_comp - a_reb),
+        "fit_max_m_s": fit_max, "fit_points": int(np.sum(use)),
+        "adc_latency_ms": 1000 * adc_latency_s(cfg),
+    })
+    v_all = np.concatenate([vr, vc])
+    order = np.argsort(v_all)
+    res["v_table"] = v_all[order].tolist()
+    res["F_damp_table"] = np.concatenate([fr, fc])[order].tolist()
+    res["F_raw_table"] = np.concatenate([fr + static, fc + static])[order].tolist()
+    res["F_std_table"] = np.array([s["reb"]["F_std"] for s in st] + [s["comp"]["F_std"] for s in st])[order].tolist()
+    if sum(s["work_J_per_cycle"] for s in st) < 0:
+        res["warnings"].append(
+            "Force and speed have opposite signs (the shock appears to add energy). "
+            "The calibration direction was entered wrong, or the phase check failed.")
+    if max(s["angle_resid_deg"] for s in st) > 1.0:
+        res["warnings"].append("Crank speed was not steady within a stage (angle scatter over 1 degree).")
+    if res["static_drift_N"] > 0.25 * max(1e-9, np.max(np.abs(res["F_damp_table"]))):
+        res["warnings"].append(
+            f"The load cell zero moved {res['static_drift_N']:.2f} N during the run. "
+            "Damping numbers are corrected for it, but the cell or its mount is drifting.")
+    return res
+
+
+def fundamental(theta, f):
+    """Least-squares first harmonic of f(theta): f ~ a*cos + b*sin (+ mean, 2nd, 3rd)."""
+    cols = [np.ones_like(theta)]
+    for k in (1, 2, 3):
+        cols += [np.cos(k * theta), np.sin(k * theta)]
+    coef, *_ = np.linalg.lstsq(np.column_stack(cols), f, rcond=None)
+    return coef[1], coef[2]
+
+
+def find_full_extension(fwd_rows, rev_rows, spr, cfg):
+    """Forward and reverse runs at the same speed are mirror images about the
+    crank angle of full extension, for any shock and any ADC delay. Find that
+    mirror axis from the first harmonic of each run."""
+    c1 = []
+    ab = []
+    for rows in (fwd_rows, rev_rows):
+        sig = stage_signals(rows, spr, cfg, index_offset_deg=0.0)
+        a, b = fundamental(sig["theta"], sig["F"])
+        ab.append((a, b))
+        c1.append(0.5 * (a - 1j * b))
+    theta0 = (-0.5 * np.angle(c1[0] * c1[1])) % np.pi
+    # Two candidate axes 180 deg apart. The right one has the shock absorbing energy.
+    a, b = ab[0]
+    if b * math.cos(theta0) - a * math.sin(theta0) < 0:
+        theta0 += np.pi
+    amp = 2 * abs(c1[0])
+    return float(np.degrees(theta0) % 360.0), float(amp)
+
+
+def hole_piston_force(v, holes, hole_mm, cst, bore_mm=13.0, shaft_mm=3.0, piston_mm=2.0,
+                      density=970.0, vented=True):
+    """Rough expected damping force [N] for a plain piston with round holes
+    (same hole model as the project's damper-force notes: Poiseuille + Sampson
+    viscous terms plus entrance/exit losses). No shims, no leak past the piston.
+    Compression in a vented shock is capped at about 1 atm x piston area."""
+    v = np.asarray(v, float)
+    a_ann = math.pi / 4 * ((bore_mm / 1000) ** 2 - (shaft_mm / 1000) ** 2)
+    d, length = hole_mm / 1000.0, piston_mm / 1000.0
+    mu = cst * 1e-6 * density
+    q = a_ann * np.abs(v) / holes
+    u = q / (math.pi / 4 * d * d)
+    dp = 128 * mu * length * q / (math.pi * d ** 4) + 24 * mu * q / d ** 3 \
+        + (0.452 + 0.0364 * length / d + 1.0) * density * u * u / 2
+    f = dp * a_ann * np.sign(v)
+    if vented:
+        f = np.where(v > 0, np.minimum(f, 99000.0 * a_ann), f)
+    return f
+
+
+# ----------------------------------------------------------------------------
+# Output
+# ----------------------------------------------------------------------------
+
+BLUE, ORANGE = "#2a78d6", "#eb6834"
+SURFACE, INK, INK2, GRID = "#fcfcfb", "#0b0b0b", "#52514e", "#e4e3df"
+SPEED_RAMP = ["#c5dcf5", "#9cc3ee", "#72a9e6", "#4a90dd", "#2a78d6", "#1f61b3", "#174b8c", "#103766"]
+
+
+def write_outputs(res, folder, name, meta):
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, "fv_table.csv"), "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["v_m_s", "F_damping_N", "v_in_s", "F_damping_lbf", "F_raw_N", "F_std_N"])
+        for v, fd, fraw, sd in zip(res["v_table"], res["F_damp_table"], res["F_raw_table"], res["F_std_table"]):
+            w.writerow([f"{v:.5f}", f"{fd:.4f}", f"{v / M_PER_IN:.4f}", f"{fd / N_PER_LBF:.5f}",
+                        f"{fraw:.4f}", f"{sd:.4f}"])
+    with open(os.path.join(folder, "loops.csv"), "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["v_peak_m_s", "crank_deg", "x_mm", "v_m_s", "F_raw_N"])
+        for s in res["stages"]:
+            for th, x, v, fo in zip(s["loop_theta_deg"], s["loop_x_mm"], s["loop_v"], s["loop_F"]):
+                if fo is not None:
+                    w.writerow([f"{s['v_peak']:.4f}", f"{th:.1f}", f"{x:.4f}", f"{v:.5f}", f"{fo:.4f}"])
+    with open(os.path.join(folder, "matlab_table.txt"), "w") as f:
+        f.write(matlab_block(res))
+    summary = {k: v for k, v in res.items() if k != "stages"}
+    summary["name"] = name
+    summary["meta"] = meta
+    summary["stages"] = [{k: v for k, v in s.items() if not k.startswith("loop_")} for s in res["stages"]]
+    with open(os.path.join(folder, "summary.json"), "w") as f:
+        json.dump(summary, f, indent=2)
+    try:
+        plot(res, os.path.join(folder, "plot.png"), name)
+    except Exception as e:                                  # plotting must never lose a run
+        print(f"(plot skipped: {e})")
+
+
+def matlab_block(res):
+    """Damper table in the layout quarter_car_tabulated.m uses: speeds in in/s
+    starting at 0, forces in lb as positive numbers, one row per setting."""
+    v = np.array(res["v_table"])
+    f = np.array(res["F_damp_table"])
+    comp, reb = v > 0, v < 0
+    vc, fc = v[comp] / M_PER_IN, f[comp] / N_PER_LBF
+    vr, fr = -v[reb][::-1] / M_PER_IN, -f[reb][::-1] / N_PER_LBF
+    fmt = lambda a: " ".join(f"{q:.3f}" for q in np.concatenate([[0.0], a]))
+    out = ["% Paste into quarter_car_tabulated.m in place of the AFCO tables.",
+           "% Speeds in in/s, forces in lb. Measured on the RC shock dyno.",
+           f"DAMP_V      = [{fmt(vc)}];", "DAMP_CLICKS = 0;",
+           f"DAMP_COMP = [{fmt(fc)}];", f"DAMP_REB  = [{fmt(fr)}];"]
+    if not np.allclose(vc, vr, rtol=0.02):
+        out.append(f"% Rebound speeds differ slightly from DAMP_V: [{fmt(vr)}]")
+    return "\n".join(out) + "\n"
+
+
+def plot(res, path, name):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    plt.rcParams.update({"font.size": 10, "axes.edgecolor": GRID, "axes.labelcolor": INK2,
+                         "xtick.color": INK2, "ytick.color": INK2, "text.color": INK,
+                         "axes.spines.top": False, "axes.spines.right": False})
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(12, 5), facecolor=SURFACE)
+    for a in (a1, a2):
+        a.set_facecolor(SURFACE)
+        a.grid(True, color=GRID, linewidth=0.8)
+        a.set_axisbelow(True)
+
+    v = np.array(res["v_table"])
+    fd = np.array(res["F_damp_table"])
+    comp, reb = v > 0, v < 0
+    top = res["stages"][-1]
+    lf = np.array([np.nan if q is None else q for q in top["loop_F"]]) - top["static_N"]
+    a1.plot(np.append(top["loop_v"], top["loop_v"][0]), np.append(lf, lf[0]),
+            color="#b9b8b2", linewidth=1.2, zorder=1)
+    fr = res["friction_N"]
+    for mask, col, c, sign, label in ((comp, BLUE, res["c_comp_Nsm"], 1, "Compression"),
+                                      (reb, ORANGE, res["c_reb_Nsm"], -1, "Rebound")):
+        vv = np.array([0, v[mask][np.argmax(np.abs(v[mask]))]])
+        a1.plot(vv, sign * fr + c * vv, color=col, linewidth=2, zorder=2)
+        a1.plot(v[mask], fd[mask], "o", color=col, markersize=8, markeredgecolor=SURFACE,
+                markeredgewidth=1.5, zorder=3,
+                label=f"{label}: {c:.1f} N·s/m ({c / NSM_PER_LBSIN:.3f} lb·s/in)")
+    exp = res.get("expected")
+    if exp:
+        ve = np.linspace(-np.max(np.abs(v)), np.max(np.abs(v)), 81)
+        a1.plot(ve, hole_piston_force(ve, **exp), color=INK2, linewidth=1.2, linestyle="--",
+                zorder=1, label=f"Estimate: {exp['holes']} x {exp['hole_mm']} mm holes, {exp['cst']:.0f} cSt")
+    a1.axhline(0, color=INK2, linewidth=0.8)
+    a1.axvline(0, color=INK2, linewidth=0.8)
+    a1.set_xlabel("Shaft speed, m/s (compression positive)")
+    a1.set_ylabel("Damping force, N")
+    a1.set_title("Damping force at peak shaft speed", loc="left", fontsize=11)
+    a1.legend(frameon=False, loc="upper left")
+    a1.text(0.99, 0.02, "Grey loop: full cycle at top speed", transform=a1.transAxes,
+            ha="right", va="bottom", fontsize=8, color=INK2)
+
+    n = len(res["stages"])
+    for i, s in enumerate(res["stages"]):
+        col = SPEED_RAMP[min(len(SPEED_RAMP) - 1, int(round(i * (len(SPEED_RAMP) - 1) / max(1, n - 1))))]
+        x = np.array(s["loop_x_mm"])
+        f = np.array([np.nan if q is None else q for q in s["loop_F"]])
+        a2.plot(np.append(x, x[0]), np.append(f, f[0]), color=col, linewidth=2)
+    a2.set_xlabel("Shaft travel from full extension, mm")
+    a2.set_ylabel("Force on load cell, N")
+    a2.set_title(f"Force vs travel, {res['stages'][0]['v_peak']:.2f} to {res['stages'][-1]['v_peak']:.2f} m/s "
+                 "(darker = faster)", loc="left", fontsize=11)
+    fig.suptitle(name, x=0.01, ha="left", fontsize=13, fontweight="bold")
+    fig.tight_layout(rect=(0, 0, 1, 0.95))
+    fig.savefig(path, dpi=140, facecolor=SURFACE)
+    plt.close(fig)
+
+
+def print_summary(res):
+    print()
+    print(f"  {'peak speed':>10}  {'compression':>12}  {'rebound':>10}   (damping force, N)")
+    for s in res["stages"]:
+        print(f"  {s['v_peak']:>8.3f} m/s  {s['comp']['F'] - s['static_N']:>10.2f} N  "
+              f"{s['reb']['F'] - s['static_N']:>8.2f} N")
+    print()
+    print(f"  Compression damping  {res['c_comp_Nsm']:7.2f} N·s/m   {res['c_comp_lbsin']:.4f} lb·s/in")
+    print(f"  Rebound damping      {res['c_reb_Nsm']:7.2f} N·s/m   {res['c_reb_lbsin']:.4f} lb·s/in")
+    print(f"  Static force at mid stroke  {res['static_force_N']:.2f} N")
+    print(f"  Seal friction (estimate)    {res['friction_N']:.2f} N")
+    print(f"  Load cell zero moved        {res['static_drift_N']:.2f} N during the run")
+    print(f"  ADC delay used              {res['adc_latency_ms']:.1f} ms")
+    for w in res["warnings"]:
+        print(f"  WARNING: {w}")
+
+
+# ----------------------------------------------------------------------------
+# Commands
+# ----------------------------------------------------------------------------
+
+def open_dyno(args, cfg):
+    """Returns (dyno, cfg). cfg gains the ADC type and rate the firmware reports."""
+    link = SimLink(adc=args.sim) if args.sim else SerialLink(args.port or cfg["port"], cfg["baud"])
+    d = Dyno(link)
+    d.identify()
+    cfg = dict(cfg)
+    cfg["_adc_type"] = d.info["type"]
+    cfg["_adc_sps"] = d.info["sps"]
+    if args.sim:                       # the fake dyno brings its own calibration
+        t = link.t
+        cfg.update({"counts_per_newton": t["counts_per_newton"], "tare_counts": t["tare"],
+                    "crank_radius_mm": t["radius_m"] * 1000})
+    return d, cfg
+
+
+def saveable(cfg):
+    return {k: v for k, v in cfg.items() if not k.startswith("_")}
+
+
+def parse_expect(text):
+    if not text:
+        return None
+    p = [float(q) for q in text.split(",")]
+    keys = ["holes", "hole_mm", "cst", "bore_mm", "shaft_mm", "piston_mm"]
+    out = dict(zip(keys, p))
+    out["holes"] = int(out["holes"])
+    return out
+
+
+def measure_phase(d, cfg, rps, cycles):
+    """Run forward then reverse at one speed and return the crank angle of
+    full extension, in degrees after the home position."""
+    spr = d.info["spr"]
+    rps = desync(rps, d.info["sps"])
+    rows = {}
+    for name, dcmd in (("forward", "D1"), ("reverse", "D0")):
+        d.cmd(dcmd, "OK")
+        d.stream_on()
+        rows[name], _ = d.record_stage(rps, cycles, 2, cfg, forward=(name == "forward"))
+        d.stop_motor(cfg)
+        d.stream_off()
+    d.cmd("D1", "OK")
+    return find_full_extension(rows["forward"], rows["reverse"], spr, cfg)
+
+
+def cmd_info(args, cfg):
+    d, cfg = open_dyno(args, cfg)
+    i = d.info
+    print(f"Load cell ADC: {i['type']}")
+    r = cfg["crank_radius_mm"] / 1000.0
+    print(f"Steps per rev {i['spr']}, index sensor {'yes' if i['idx'] else 'NO'}, {i['sps']:.0f} samples/s")
+    print(f"Crank speed range {i['minrps']:.3f} to {i['maxrps']:.2f} rev/s")
+    print(f"With a {cfg['crank_radius_mm']} mm crank that is {2 * math.pi * r * i['minrps']:.3f} "
+          f"to {2 * math.pi * r * i['maxrps']:.2f} m/s peak shaft speed")
+    print("ADC check:", d.cmd("G", "REG"), "(an ADS1220 should say REG 0E C4 C0 00)")
+    mean, lo, hi = d.raw(2)
+    print(f"Raw load cell reading {mean:.0f} counts, noise {hi - lo:.0f} counts peak to peak")
+    t = d.temperature(cfg)
+    if t is not None:
+        print(f"Shock temperature {t:.1f} C")
+
+
+def cmd_monitor(args, cfg):
+    d, cfg = open_dyno(args, cfg)
+    cpn = cfg.get("counts_per_newton")
+    print("Live reading. Ctrl+C to stop.")
+    try:
+        for _ in range(args.count) if args.count else iter(int, 1):
+            mean, lo, hi = d.raw(1)
+            if cpn:
+                f = (mean - cfg["tare_counts"]) / cpn
+                print(f"\r{f:8.3f} N   {1000 * f / G:8.1f} g   noise {abs((hi - lo) / cpn):.3f} N p-p   ", end="")
+            else:
+                print(f"\r{mean:10.0f} counts   noise {hi - lo:.0f} p-p   (not calibrated)   ", end="")
+            sys.stdout.flush()
+    except KeyboardInterrupt:
+        pass
+    print()
+
+
+def cmd_calibrate(args, cfg):
+    d, cfg = open_dyno(args, cfg)
+    input("Take all load off the cell (no shock attached), then press Enter...")
+    tare, lo, hi = d.raw(8)
+    print(f"Zero = {tare:.0f} counts (noise {hi - lo:.0f} p-p)")
+    way = ""
+    while way not in ("r", "c"):
+        way = input("Will the weights PULL on the cell like a shock in rebound (r, the usual hanging "
+                    "weight) or PUSH like a shock in compression (c)? [r/c] ").strip().lower()
+    pts = []
+    while True:
+        s = input("Known mass in grams (blank to finish): ").strip()
+        if not s:
+            break
+        mean, lo, hi = d.raw(8)
+        pts.append((float(s) / 1000.0 * G, mean - tare))
+        print(f"   {float(s):.1f} g -> {mean - tare:+.0f} counts")
+    if not pts:
+        print("No weights entered. Nothing saved.")
+        return
+    fn = np.array([p[0] for p in pts])
+    dc = np.array([p[1] for p in pts])
+    slope = float(np.sum(fn * dc) / np.sum(fn * fn))          # counts per newton of applied load
+    cpn = slope if way == "c" else -slope
+    worst = float(np.max(np.abs(dc - slope * fn)) / abs(slope))
+    cfg["tare_counts"] = tare
+    cfg["counts_per_newton"] = cpn
+    print(f"Calibration: {abs(cpn):.1f} counts per newton. Worst point is off by {worst:.3f} N.")
+    if len(pts) < 2:
+        print("Tip: use 2 or 3 different weights so a bad point shows up.")
+    print("Now run `monitor` and load the cell the OTHER way with the same weight. "
+          "It should read the same number with the opposite sign.")
+    if not args.sim:
+        save_config(saveable(cfg), args.config)
+
+
+def cmd_phase(args, cfg):
+    d, cfg = open_dyno(args, cfg)
+    try:
+        print("Homing...")
+        d.home()
+        print(f"Running forward, then reverse, at about {args.rps} rev/s...")
+        off, amp = measure_phase(d, cfg, args.rps, args.cycles)
+    except (DynoError, KeyboardInterrupt):
+        d.abort()
+        raise
+    print(f"Full extension is {off:.2f} degrees after the home position.")
+    if amp < 0.2:
+        print("WARNING: the force signal was under 0.2 N, so this angle is not trustworthy. "
+              "Use a higher --rps.")
+    if not d.info.get("idx"):
+        print("No index sensor: `run` repeats this check by itself every time, so nothing is saved.")
+    elif not args.sim:
+        cfg["index_offset_deg"] = off
+        save_config(saveable(cfg), args.config)
+    return off
+
+
+def cmd_predict(args, cfg):
+    exp = parse_expect(args.piston)
+    speeds = np.array([float(q) for q in args.speeds.split(",")])
+    fc = hole_piston_force(speeds, **exp)
+    fr = -hole_piston_force(-speeds, **exp)
+    print(f"Estimate for {exp['holes']} x {exp['hole_mm']} mm holes, {exp['cst']:.0f} cSt oil "
+          f"(bore {exp.get('bore_mm', 13.0)} mm, shaft {exp.get('shaft_mm', 3.0)} mm, "
+          f"piston {exp.get('piston_mm', 2.0)} mm thick)")
+    print(f"  {'speed':>10}  {'compression':>12}  {'rebound':>10}")
+    for v, a, b in zip(speeds, fc, fr):
+        print(f"  {v:>6.3f} m/s  {a:>10.2f} N  {b:>8.2f} N")
+    lo = speeds[0]
+    c0 = -hole_piston_force(-lo, **exp) / lo
+    print(f"  Low speed damping about {c0:.1f} N·s/m = {c0 / NSM_PER_LBSIN:.3f} lb·s/in")
+    res = {"v_table": np.concatenate([-speeds[::-1], speeds]).tolist(),
+           "F_damp_table": np.concatenate([-fr[::-1], fc]).tolist()}
+    print()
+    print(matlab_block(res).replace("Measured on the RC shock dyno.", "ESTIMATE from hole size and oil, not measured."))
+
+
+def cmd_run(args, cfg):
+    d, cfg = open_dyno(args, cfg)
+    if cfg.get("counts_per_newton") in (None, 0):
+        raise DynoError("Not calibrated yet. Run: python dyno.py calibrate")
+    spr = d.info["spr"]
+    sps = d.info["sps"]
+    has_index = bool(d.info.get("idx"))
+    r = cfg["crank_radius_mm"] / 1000.0
+    speeds = sorted(float(q) for q in (args.speeds or DEFAULT_SPEEDS[d.info["type"]]).split(","))
+    plan = []
+    for v in speeds:
+        rps = v / (2 * math.pi * r)
+        if rps > d.info["maxrps"] * 1.001:
+            print(f"Skipping {v} m/s: needs {rps:.1f} rev/s, the firmware limit is {d.info['maxrps']:.1f}.")
+            continue
+        if rps < d.info["minrps"]:
+            print(f"Skipping {v} m/s: below the slowest crank speed.")
+            continue
+        plan.append((v, desync(rps, sps)))
+    if not plan:
+        raise DynoError("No speeds left to run.")
+
+    temp_start = d.temperature(cfg) if args.temp is None else args.temp
+    stages = []
+    error = None
+    slip_deg = None
+    try:
+        print("Homing...")
+        d.home()
+        if not has_index or args.sim:
+            # No sensor: find full extension from the shock itself, every run.
+            print("Finding full extension (forward, then reverse)...")
+            off, amp = measure_phase(d, cfg, args.phase_rps, args.phase_cycles)
+            cfg["index_offset_deg"] = off
+            print(f"  full extension is {off:.1f} degrees from where the crank started")
+            if amp < 0.2:
+                print("  WARNING: weak force signal, this angle may be off. Try a higher --phase-rps.")
+        d.stream_on()
+        for v, rps in plan:
+            n = int(min(200, max(5, math.ceil(2.5 * rps), math.ceil(900.0 * rps / sps))))
+            print(f"  {v:.3f} m/s  ({rps:.2f} rev/s, {n} cycles)")
+            rows, dropped = d.record_stage(rps, n, 1 if rps < 1 else 3, cfg)
+            if dropped:
+                print("    note: some samples were lost on the way to the PC")
+            stages.append((rps, rows))
+        d.stop_motor(cfg)
+        d.stream_off()
+        if not has_index and args.check_slip:
+            off2, _ = measure_phase(d, cfg, args.phase_rps, args.phase_cycles)
+            slip_deg = (off2 - cfg["index_offset_deg"] + 180) % 360 - 180
+            print(f"  skipped step check: crank reference moved {slip_deg:+.1f} degrees during the run")
+    except KeyboardInterrupt:
+        d.abort()
+        error = "Stopped by user."
+    except DynoError as e:
+        d.abort()
+        error = str(e)
+    if error:
+        print(f"STOPPED: {error}")
+        if len(stages) < 2:
+            raise DynoError("Fewer than two speeds finished, nothing to analyse.")
+        print(f"Analysing the {len(stages)} speeds that finished.")
+    temp_end = None
+    if not error:
+        temp_end = d.temperature(cfg) if args.temp is None else args.temp
+
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    folder = os.path.join(args.out, f"{args.name}_{stamp}")
+    os.makedirs(folder, exist_ok=True)
+    np.savez_compressed(os.path.join(folder, "raw.npz"),
+                        rps=np.array([q[0] for q in stages]),
+                        lengths=np.array([len(q[1]) for q in stages]),
+                        rows=np.concatenate([q[1] for q in stages]), spr=spr,
+                        config=json.dumps(cfg))
+    res = analyze(stages, spr, cfg, fit_max=args.fit_max)
+    res["expected"] = parse_expect(args.expect)
+    if slip_deg is not None and abs(slip_deg) > 5:
+        res["warnings"].append(f"The crank reference moved {slip_deg:+.1f} degrees during the run. "
+                               "The motor probably skipped steps. Lower the top speed.")
+    meta = {"note": args.note, "temp_start_C": temp_start, "temp_end_C": temp_end,
+            "stopped_early": error, "slip_check_deg": slip_deg, "config": cfg, "time": stamp}
+    write_outputs(res, folder, args.name, meta)
+    print_summary(res)
+    print(f"\nSaved to {folder}")
+    return res
+
+
+def cmd_analyze(args, cfg):
+    z = np.load(os.path.join(args.folder, "raw.npz"))
+    saved = json.loads(str(z["config"]))
+    if not args.use_current_config:
+        cfg = saved
+    spr = int(z["spr"])
+    stages, i = [], 0
+    for rps, n in zip(z["rps"], z["lengths"]):
+        stages.append((float(rps), z["rows"][i:i + n]))
+        i += n
+    if args.latency_ms is not None:
+        cfg["adc_latency_ms"] = args.latency_ms
+    res = analyze(stages, spr, cfg, fit_max=args.fit_max)
+    res["expected"] = parse_expect(args.expect)
+    name = os.path.basename(os.path.normpath(args.folder))
+    write_outputs(res, args.folder, name, {"reanalysed": True, "config": cfg})
+    print_summary(res)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description="RC shock dyno host program")
+    p.add_argument("--port", help="serial port, e.g. COM5")
+    p.add_argument("--config", default="dyno_config.json")
+    p.add_argument("--sim", action="store_const", const="hx711", default=None,
+                   help="use a simulated dyno like today's hardware (HX711, no index sensor)")
+    p.add_argument("--sim-ads1220", dest="sim", action="store_const", const="ads1220",
+                   help="use a simulated dyno like the upgrade (ADS1220 + index sensor)")
+    sub = p.add_subparsers(dest="command", required=True)
+    sub.add_parser("info")
+    m = sub.add_parser("monitor")
+    m.add_argument("--count", type=int, default=0, help="number of readings (0 = until Ctrl+C)")
+    sub.add_parser("calibrate")
+    ph = sub.add_parser("phase")
+    ph.add_argument("--rps", type=float, default=1.0, help="crank speed for the check, rev/s")
+    ph.add_argument("--cycles", type=int, default=10)
+    pr = sub.add_parser("predict", help="rough expected damping from hole size and oil")
+    pr.add_argument("--piston", required=True,
+                    help="HOLES,HOLE_MM,CST[,BORE_MM,SHAFT_MM,PISTON_THICKNESS_MM] e.g. 4,1.4,400")
+    pr.add_argument("--speeds", default="0.02,0.05,0.10,0.15,0.20,0.30,0.40,0.50")
+    r = sub.add_parser("run")
+    r.add_argument("--name", required=True, help="label for this test, e.g. b71_front_35wt")
+    r.add_argument("--speeds", default=None, help="peak shaft speeds in m/s, comma separated")
+    r.add_argument("--expect", default=None,
+                   help="draw an estimate on the plot: HOLES,HOLE_MM,CST e.g. 4,1.4,400")
+    r.add_argument("--check-slip", action="store_true",
+                   help="no index sensor: repeat the phase check after the run to catch skipped steps")
+    r.add_argument("--phase-rps", type=float, default=1.0)
+    r.add_argument("--phase-cycles", type=int, default=10)
+    r.add_argument("--fit-max", type=float, default=None, help="only fit damping up to this speed, m/s")
+    r.add_argument("--temp", type=float, default=None, help="shock body temperature in C, if measured by hand")
+    r.add_argument("--note", default="")
+    r.add_argument("--out", default="runs")
+    a = sub.add_parser("analyze")
+    a.add_argument("folder")
+    a.add_argument("--fit-max", type=float, default=None)
+    a.add_argument("--expect", default=None)
+    a.add_argument("--latency-ms", type=float, default=None, help="override the ADC delay")
+    a.add_argument("--use-current-config", action="store_true",
+                   help="use dyno_config.json instead of the settings saved with the run")
+    args = p.parse_args(argv)
+    cfg = load_config(args.config)
+    try:
+        return {"info": cmd_info, "monitor": cmd_monitor, "calibrate": cmd_calibrate,
+                "phase": cmd_phase, "run": cmd_run, "analyze": cmd_analyze,
+                "predict": cmd_predict}[args.command](args, cfg)
+    except DynoError as e:
+        print(f"ERROR: {e}")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
