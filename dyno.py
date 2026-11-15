@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-dyno.py - PC side of the RC shock dyno (pairs with shock_dyno_v2.ino).
+dyno.py - PC side of the RC shock dyno (pairs with shock_dyno_esp32.ino or shock_dyno_v2.ino).
 
 Needs:  pip install pyserial numpy matplotlib
 
@@ -38,7 +38,7 @@ NSM_PER_LBSIN = 175.126835          # 1 lbf*s/in in N*s/m
 N_PER_LBF = 4.4482216
 M_PER_IN = 0.0254
 
-FL_HOMED, FL_NOINDEX, FL_DROPPED, FL_HOSTLOST, FL_ATSPEED, FL_REVERSE = 1, 2, 4, 8, 16, 32
+FL_HOMED, FL_NOINDEX, FL_DROPPED, FL_HOSTLOST, FL_ATSPEED, FL_REVERSE, FL_COUNTERR = 1, 2, 4, 8, 16, 32, 64
 ADC_FULL_SCALE = 2 ** 23
 
 DEFAULT_CONFIG = {
@@ -119,7 +119,7 @@ class SerialLink:
                 raise DynoError(f"Set the port with --port. Ports found: {ports or 'none'}")
             port = ports[0]
         self.ser = serial.Serial(port, baud, timeout=0.05)
-        time.sleep(2.0)                      # the Nano resets when the port opens
+        time.sleep(2.0)                      # the board may reset when the port opens
         self.ser.reset_input_buffer()
         self.realtime = True
 
@@ -342,9 +342,13 @@ class Dyno:
         info = {}
         for part in s.split()[1:]:
             k, v = part.split("=")
-            info[k] = v if k == "type" else float(v)
+            info[k] = v if k in ("type", "mcu") else float(v)
         info["spr"] = int(info["spr"])
         info.setdefault("type", "ads1220")
+        info.setdefault("mcu", "nano")
+        if info.get("step", 1) == 0:
+            raise DynoError("The ESP32 step counter did not start. Reflash the firmware, and check the "
+                            "esp32 board package is version 3.x.")
         self.info = info
         if not info.get("adc"):
             raise DynoError("The load cell ADC is not answering. Check its power and data wiring.")
@@ -440,6 +444,10 @@ class Dyno:
             raise DynoError("The dyno stopped itself: it lost contact with the PC.")
         if fl & FL_NOINDEX:
             raise DynoError("Index pulses stopped. The motor stalled or the index sensor failed.")
+        if fl & FL_COUNTERR:
+            raise DynoError("The ESP32 step counter does not match the commanded speed, so position cannot be "
+                            "trusted. Set PIN_STEP_SENSE to a free pin in the firmware and add a jumper from "
+                            "GPIO25 to that pin.")
         if forward and self.info.get("idx"):
             worst = int(np.max(np.abs(pk[:, 4])))
             if worst > cfg["slip_tolerance_steps"]:
@@ -885,7 +893,7 @@ def measure_phase(d, cfg, rps, cycles):
 def cmd_info(args, cfg):
     d, cfg = open_dyno(args, cfg)
     i = d.info
-    print(f"Load cell ADC: {i['type']}")
+    print(f"Board: {i['mcu']}. Load cell ADC: {i['type']}")
     r = cfg["crank_radius_mm"] / 1000.0
     print(f"Steps per rev {i['spr']}, index sensor {'yes' if i['idx'] else 'NO'}, {i['sps']:.0f} samples/s")
     print(f"Crank speed range {i['minrps']:.3f} to {i['maxrps']:.2f} rev/s")
