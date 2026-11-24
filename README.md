@@ -5,8 +5,10 @@ Electronics and code for the 1/10 scale shock dyno: a NEMA 17 turns an eccentric
 | File | What it is |
 |---|---|
 | `shock_dyno_esp32/shock_dyno_esp32.ino` | ESP32 firmware (main version). `ADC_TYPE 1` HX711 (today), `ADC_TYPE 2` ADS1220 (upgrade). |
+| `dyno_gui.py` | The dyno window: buttons, live force plot, jog, calibrate, test sweeps, results plot. Uses `dyno.py` underneath. |
+| `dyno_gui.bat` | Double-click on Windows to open the window. Installs what it needs the first time. |
 | `dyno.py` | Laptop script: menu, check, calibrate, run a speed sweep, export tables and plots. Works with either board. |
-| `dyno_menu.bat` | Double-click on Windows to open the menu. |
+| `dyno_menu.bat` | Double-click on Windows to open the text menu (same jobs as the window, no plots). |
 | `dyno_demo.bat` | Double-click to try the menu on a pretend dyno (no hardware). |
 | `docs/wiring.html` | ESP32 wiring diagrams for both setups, built from the part datasheets. |
 | `tools/make_wiring_page.py` | Rebuilds `docs/wiring.html` if a pin changes. |
@@ -29,15 +31,38 @@ Firmware settings for this setup are the defaults: `ADC_TYPE 1`, `MICROSTEPS 8`,
 1. Install Python 3 from python.org. On the first installer screen tick "Add python.exe to PATH".
 2. Open **Command Prompt**: Start menu, type `cmd`, press Enter. Run:
    ```
-   py -m pip install pyserial numpy matplotlib
+   py -m pip install pyserial numpy matplotlib pyside6
    ```
+   (`dyno_gui.bat` does this for you the first time if you skip it. `pyside6` is only needed for the window.)
 3. USB driver for the ESP32 board. It uses a Silicon Labs CP2102 chip, so it needs the **CP210x Universal Windows Driver** from https://www.silabs.com/developers/usb-to-uart-bridge-vcp-drivers?tab=downloads. Extract the zip, right-click `silabser.inf`, Install (on Windows 11 it may be under "Show more options"). Unplug and replug the board. Device Manager should then list it under **Ports (COM & LPT)** as "Silicon Labs CP210x USB to UART Bridge (COM7)" or similar. The number is different on every computer. (The Nano clone uses a CH340 chip instead: its driver, version 3.7 or older.)
 4. Arduino IDE, Boards Manager: install "esp32 by Espressif Systems", version 3.x. The sketch refuses to build on 2.x.
 5. Open `shock_dyno_esp32/shock_dyno_esp32.ino`, set the options at the top (section 1), board "ESP32 Dev Module", the port from step 3, Upload. If it hangs at `Connecting...`, hold the BOOT button until it starts writing. If it fails partway, set Tools > Upload Speed to 115200.
 
-## 3. Start the menu
+## 3. Start the dyno window (or the text menu)
 
 **Close the Arduino Serial Monitor first.** Only one program can use the port at a time.
+
+### The window
+
+Double-click `dyno_gui.bat`. The first time it installs PySide6 and matplotlib (a minute or two), then the window opens and connects to the ESP32 by itself when it is the only USB board plugged in. Otherwise pick the port in the drop-down at the top left and press **Connect**.
+
+| Part of the window | What it does |
+|---|---|
+| Top bar | Port, Connect, what the board reports, **Check connection**, **Board test**, and the red **STOP**. |
+| **STOP** (or the Esc key) | Stops the motor at once and turns the driver off, whatever is running, including a test sweep. |
+| Jog the motor | Set a peak shaft speed (box or slider; it shows rev/s and rpm), **Run at this speed**, **Ramp to a stop**, Reverse. While the motor turns the PC watchdog is armed: if the window freezes or crashes, the dyno stops itself within 2 s. Closing the window stops the motor too. |
+| Load cell | Big force readout, **Live view** (force vs time plot, last 10 s), **Zero**, **Calibrate...** (a step-by-step dialog with known masses). Before calibrating it shows raw counts. |
+| Test sweep | Name, speeds, a note, then **Run test sweep**. The progress bar counts the speeds; the force vs speed plot fills in when it finishes, with compression and rebound damping in N·s/m and lb·s/in. Files are saved in `runs` exactly as from the menu. |
+| Open a saved run... / Show files | Plot any earlier run folder again, or open the folder with its CSV, MATLAB table and plot. |
+| Log (bottom right) | Everything the dyno and the script report. |
+
+**Dev mode:** with only the ESP32 on USB, a yellow bar says no load cell board is answering. Jog, Check connection and Board test work; the load cell buttons and test sweeps are greyed out (hover for why).
+
+**Practice without hardware:** pick "Simulator" in the port drop-down and press Connect. Everything works on a pretend shock (about 32 N·s/m compression, 46 N·s/m rebound), so a sweep should get close to those numbers. Nothing is sent to the board and the simulator never overwrites your calibration.
+
+If the window will not open, the black window behind it shows why (usually a missing package: run `py -m pip install pyside6 matplotlib`).
+
+### The text menu
 
 **Easiest:** double-click `dyno_menu.bat` in this folder.
 
@@ -67,7 +92,7 @@ While jogging the PC watchdog is not active (it only runs while data streams), s
 
 With just the board on USB, the menu opens in dev mode: the header says no load cell board is answering. These work: 1 (check the connection and firmware), 5 (jog: sends step pulses, harmless with nothing wired) and 7 (board test). Options 2, 3, 4 and 6 say they need the load cell board.
 
-Run **7, Board test** first. It runs the step output at 0.25 rev/s for 2 s and checks the ESP32 counted every pulse: this is what tracks crank position, and it has never run on real hardware before. Pass = position tracking will work once the motor is wired. Fail = set `PIN_STEP_SENSE` to 32 in the sketch, jumper GPIO25 to GPIO32, upload, test again.
+Run **7, Board test** first. It runs the step output at 0.25 rev/s for 2 s and checks the ESP32 counted every pulse: this is what tracks crank position (it passed on the first real board, 801 of 801 pulses). Pass = position tracking will work once the motor is wired. Fail = set `PIN_STEP_SENSE` to 32 in the sketch, jumper GPIO25 to GPIO32, upload, test again.
 The same check from Command Prompt: `py dyno.py bench`.
 
 To see every menu screen with fake readings (live force, calibrate, a full test sweep), double-click `dyno_demo.bat`. Nothing it does touches the board.
