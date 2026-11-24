@@ -5,7 +5,8 @@ Electronics and code for the 1/10 scale shock dyno: a NEMA 17 turns an eccentric
 | File | What it is |
 |---|---|
 | `shock_dyno_esp32/shock_dyno_esp32.ino` | ESP32 firmware (main version). `ADC_TYPE 1` HX711 (today), `ADC_TYPE 2` ADS1220 (upgrade). |
-| `dyno.py` | Laptop script: check, calibrate, run a speed sweep, export tables and plots. Works with either board. |
+| `dyno.py` | Laptop script: menu, check, calibrate, run a speed sweep, export tables and plots. Works with either board. |
+| `dyno_menu.bat` | Double-click on Windows to open the menu. |
 | `docs/wiring.html` | ESP32 wiring diagrams for both setups, built from the part datasheets. |
 | `tools/make_wiring_page.py` | Rebuilds `docs/wiring.html` if a pin changes. |
 | `cam/CAMGenerator.m` | MATLAB: sine cam DXF for a roller follower. Not used by the Scotch yoke, which needs a plain offset circle. |
@@ -22,17 +23,33 @@ Electronics and code for the 1/10 scale shock dyno: a NEMA 17 turns an eccentric
 
 Firmware settings for this setup are the defaults: `ADC_TYPE 1`, `MICROSTEPS 8`, `USE_INDEX 0`, `USE_BLUETOOTH 0`. Set `HX711_SPS` to 10 if the board's RATE pin has not been changed to 80.
 
-## 2. Windows setup
+## 2. Windows setup (once)
 
-1. Install Python 3 from python.org and tick "Add to PATH".
-2. In a terminal: `py -m pip install pyserial numpy matplotlib`
-3. Arduino IDE: Boards Manager, install "esp32 by Espressif Systems", version 3.x. The sketch refuses to build on 2.x.
-4. Open `shock_dyno_esp32/shock_dyno_esp32.ino`. Board "DOIT ESP32 DEVKIT V1". Upload. If it hangs at "Connecting...", hold the BOOT button until it starts.
-5. Find the port in Device Manager under Ports, for example COM5. The board needs the CP210x or CH340 USB driver.
+1. Install Python 3 from python.org. On the first installer screen tick "Add python.exe to PATH".
+2. Open **Command Prompt**: Start menu, type `cmd`, press Enter. Run:
+   ```
+   py -m pip install pyserial numpy matplotlib
+   ```
+3. USB driver for the ESP32 board. It uses a Silicon Labs CP2102 chip, so it needs the **CP210x Universal Windows Driver** from https://www.silabs.com/developers/usb-to-uart-bridge-vcp-drivers?tab=downloads. Extract the zip, right-click `silabser.inf`, Install (on Windows 11 it may be under "Show more options"). Unplug and replug the board. Device Manager should then list it under **Ports (COM & LPT)** as "Silicon Labs CP210x USB to UART Bridge (COM7)" or similar. The number is different on every computer. (The Nano clone uses a CH340 chip instead: its driver, version 3.7 or older.)
+4. Arduino IDE, Boards Manager: install "esp32 by Espressif Systems", version 3.x. The sketch refuses to build on 2.x.
+5. Open `shock_dyno_esp32/shock_dyno_esp32.ino`, set the options at the top (section 1), board "ESP32 Dev Module", the port from step 3, Upload. If it hangs at `Connecting...`, hold the BOOT button until it starts writing. If it fails partway, set Tools > Upload Speed to 115200.
 
-## 3. The menu
+## 3. Start the menu
 
-`py dyno.py --port COM5` with no command opens a numbered menu on one connection (over a Bluetooth COM port too):
+**Close the Arduino Serial Monitor first.** Only one program can use the port at a time.
+
+**Easiest:** double-click `dyno_menu.bat` in this folder.
+
+**Or from Command Prompt:**
+```
+cd %USERPROFILE%\Documents\GitHub\RC_shockdyno
+py dyno.py
+```
+(Use the folder you cloned the repo into. `cd` only has to be done once per Command Prompt window.)
+
+The script finds the ESP32's port by itself when it is the only USB serial device plugged in. It skips Bluetooth COM ports, and asks if it finds more than one USB board. To force a port, add `--port` with the number Device Manager shows, for example `py dyno.py --port COM7`. A wrong number prints the ports this computer really has.
+
+The menu:
 
 1. Check the connection (board, ADC, speed range, raw reading)
 2. Live force readout. Press Z to zero it, Q to go back.
@@ -41,18 +58,28 @@ Firmware settings for this setup are the defaults: `ADC_TYPE 1`, `MICROSTEPS 8`,
 5. Jog the motor: type a peak shaft speed in m/s, 0 to stop, R to reverse, X for an emergency stop
 6. Run a test sweep and save the results (asks for a name and the speeds)
 
-Q quits and turns the motor driver off. Ctrl+C stops the motor from anywhere. Close the Arduino Serial Monitor first: only one program can hold the port.
+Q quits and turns the motor driver off. Ctrl+C stops the motor from anywhere. Results go in a `runs` folder next to `dyno.py`.
 While jogging the PC watchdog is not active (it only runs while data streams), so stop the motor before walking away.
+
+**If it will not connect**
+
+| Message | Fix |
+|---|---|
+| `COMx does not exist on this computer` | Wrong port number. Use one from the list it prints, or leave `--port` off. |
+| `No USB serial port found` | Board unplugged, a charge-only USB cable, or the CP210x driver missing (the board sits under "Other devices" in Device Manager). |
+| `COMx is in use by another program` | Close the Arduino Serial Monitor or Serial Plotter. |
+| `No answer to '?'` | Firmware not uploaded, or the board was mid-reset. Press EN on the board and try again. |
+| `The load cell ADC is not answering` | ADC power or data wiring (drawing 1 or 2), or `ADC_TYPE` does not match the board fitted. |
 
 ## 4. Bring-up order
 
-Stop at the first step that fails.
+Stop at the first step that fails. Steps 1 to 3 and 5 are also in the menu; the commands below do the same thing one at a time, from the same Command Prompt window.
 
-1. **Link.** `py dyno.py --port COM5 info`. It should say `Board: esp32` and `hx711` and give a raw reading. "ADC not answering" means DT, SCK or 3.3 V power wiring.
-2. **Load cell.** `py dyno.py --port COM5 monitor`. Press on the cell. The number should move smoothly and come back.
-3. **Calibrate.** `py dyno.py --port COM5 calibrate`. Zero with nothing attached, then 2 or 3 known weights checked on the kitchen scale. Redo this after moving from the Nano: the bridge voltage is different on 3.3 V.
+1. **Link.** `py dyno.py info` (menu 1). It should say `Board: esp32` and `hx711` and give a raw reading. "ADC not answering" means DT, SCK or 3.3 V power wiring.
+2. **Load cell.** `py dyno.py monitor` (menu 2). Press on the cell. The number should move smoothly and come back.
+3. **Calibrate.** `py dyno.py calibrate` (menu 4). Zero with nothing attached, then 2 or 3 known weights checked on the kitchen scale. Redo this after moving from the Nano: the bridge voltage is different on 3.3 V.
 4. **Motor, no shock.** Arduino Serial Monitor at 500000 baud: `V1` should turn the crank at 1 rev per second, `V0` stops it, `X` cuts the driver. Then `P`: `pos` should have changed and `flags` should read less than 40.
-5. **First run, shock fitted, spring off.** `py dyno.py --port COM5 run --name b71_front_test --speeds 0.02,0.05,0.1`
+5. **First run, shock fitted, spring off.** `py dyno.py run --name b71_front_test --speeds 0.02,0.05,0.1` (menu 6)
 6. Add `--check-slip` to repeat the full-extension check after the run. A changed answer means the motor skipped steps.
 
 Try it with no hardware: `py dyno.py --sim run --name try` (today's setup) or `py dyno.py --sim-ads1220 run --name try` (the upgrade).

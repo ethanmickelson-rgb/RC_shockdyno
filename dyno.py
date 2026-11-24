@@ -5,7 +5,7 @@ dyno.py - PC side of the RC shock dyno (pairs with shock_dyno_esp32.ino or shock
 Needs:  pip install pyserial numpy matplotlib
 
 Easiest: a numbered menu (check, live force + zero, calibrate, jog, run)
-    python dyno.py --port COM5
+    py dyno.py                 (finds the port; add --port COM7 to force one)
 
 Typical session, one command at a time
     python dyno.py info                     check the link and the ADC
@@ -112,16 +112,48 @@ def save_config(cfg, path):
 # Serial link (real)
 # ----------------------------------------------------------------------------
 
+def pick_port(requested=None):
+    """The serial port to use. With no --port, take the only USB serial port (Bluetooth
+    ports are skipped); with several, ask. A port that does not exist gets a plain
+    error that lists the ports this computer has."""
+    import serial.tools.list_ports
+    ports = sorted(serial.tools.list_ports.comports(), key=lambda p: p.device)
+    listing = "\n".join(f"  {p.device:8s} {p.description}" for p in ports) or "  none"
+    help_ = ("Ports on this computer:\n" + listing +
+             "\nThe ESP32 shows in Device Manager under Ports (COM & LPT) as "
+             "'Silicon Labs CP210x USB to UART Bridge (COMx)'. Not there: check the USB cable "
+             "(it must carry data) and the CP210x driver.")
+    if requested:
+        if sys.platform.startswith("win") and requested.upper() not in {p.device.upper() for p in ports}:
+            raise DynoError(f"{requested} does not exist on this computer.\n{help_}")
+        return requested
+    usb = [p for p in ports if p.vid is not None]          # Bluetooth COM ports have no USB id
+    if len(usb) == 1:
+        print(f"Using {usb[0].device} ({usb[0].description}).")
+        return usb[0].device
+    if not usb:
+        raise DynoError(f"No USB serial port found. Is the ESP32 plugged in?\n{help_}")
+    if sys.stdin.isatty():
+        print("More than one USB serial port:")
+        for i, p in enumerate(usb, 1):
+            print(f"  {i}  {p.device:8s} {p.description}")
+        choice = input("Which one is the dyno? Type its number: ").strip()
+        if choice.isdigit() and 1 <= int(choice) <= len(usb):
+            return usb[int(choice) - 1].device
+    raise DynoError(f"More than one USB serial port. Pick one with --port, e.g. --port {usb[0].device}\n{help_}")
+
+
 class SerialLink:
     def __init__(self, port, baud):
         import serial
-        import serial.tools.list_ports
-        if port is None:
-            ports = [p.device for p in serial.tools.list_ports.comports()]
-            if len(ports) != 1:
-                raise DynoError(f"Set the port with --port. Ports found: {ports or 'none'}")
-            port = ports[0]
-        self.ser = serial.Serial(port, baud, timeout=0.05)
+        port = pick_port(port)
+        try:
+            self.ser = serial.Serial(port, baud, timeout=0.05)
+        except serial.SerialException as e:
+            if "denied" in str(e).lower() or "busy" in str(e).lower():
+                raise DynoError(f"{port} is in use by another program. Close the Arduino Serial Monitor "
+                                "(or anything else using the port) and try again.")
+            raise DynoError(f"Could not open {port}: {e}")
         time.sleep(2.0)                      # the board may reset when the port opens
         self.ser.reset_input_buffer()
         self.realtime = True
@@ -1127,7 +1159,7 @@ def cmd_analyze(args, cfg):
 
 
 # ----------------------------------------------------------------------------
-# Menu: one connection, numbered choices (python dyno.py --port COM5)
+# Menu: one connection, numbered choices (py dyno.py)
 # ----------------------------------------------------------------------------
 
 def _ask(prompt, default=""):
@@ -1333,7 +1365,7 @@ def cmd_menu(args, cfg):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description="RC shock dyno host program")
-    p.add_argument("--port", help="serial port, e.g. COM5")
+    p.add_argument("--port", help="serial port, e.g. COM7. Leave it off to pick the USB port automatically")
     p.add_argument("--config", default="dyno_config.json")
     p.add_argument("--sim", action="store_const", const="hx711", default=None,
                    help="use a simulated dyno like today's hardware (HX711, no index sensor)")
