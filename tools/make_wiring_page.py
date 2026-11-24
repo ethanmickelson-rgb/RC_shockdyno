@@ -144,17 +144,17 @@ def figure_now():
 
 def figure_upgrade():
     s = Svg(1190, 610, "Wiring for the upgrade: a 4 wire full bridge load cell into an ADS1220 board, ADS1220 into "
-                       "the ESP32 over SPI with its analog side on 5 V and its digital side on 3.3 V, a hall "
-                       "sensor on GPIO33, and the same TB6600 driver wiring.")
+                       "the ESP32 over SPI with both its supplies on 3.3 V, a hall sensor on GPIO33, and the "
+                       "same TB6600 driver wiring. Pin names are as printed on the purple board.")
     s.box(20, 92, 130, 200, "Load cell", "10 kg, 4 wires")
     for n, i in [("S+", 0), ("E+", 1), ("S-", 2), ("E-", 3)]:
         s.pin(150, row(i), n, "r")
     ax, aw = 260, 180
     bh = 344
     s.box(ax, 92, aw, bh, "ADS1220 board", "24 bit ADC")
-    for n, i in [("AIN0", 0), ("AVDD", 1), ("AIN1", 2), ("AVSS", 3)]:
+    for n, i in [("AIN0", 0), ("AVDD", 1), ("AIN1", 2), ("AGND", 3)]:
         s.pin(ax, row(i), n, "l")
-    rp = ["AVDD", "DVDD", "SCLK", "DIN", "DOUT", "CS", "DRDY", "AVSS+DGND+CLK"]
+    rp = ["AVDD", "DVDD", "SCLK", "MOSI", "MISO", "CS", "DRDY", "DGND+AGND+CLK"]
     for i, n in enumerate(rp):
         s.pin(ax + aw, row(i), n, "r")
     s.wire([(150, row(0)), (ax, row(0))], "ana", "signal +")
@@ -162,13 +162,18 @@ def figure_upgrade():
     s.wire([(150, row(2)), (ax, row(2))], "ana", "signal -")
     s.wire([(150, row(3)), (ax, row(3))], "gnd", "excitation -")
     nx, nw = 530, 170
-    lp = ["5V", "3V3", "GPIO18", "GPIO23", "GPIO19", "GPIO22", "GPIO21", "GND"]
-    mcu_box(s, nx, nw, bh, [(n, i) for i, n in enumerate(lp)],
+    lp = ["3V3", "GPIO18", "GPIO23", "GPIO19", "GPIO22", "GPIO21", "GND"]
+    mcu_box(s, nx, nw, bh, [(n, i + 1) for i, n in enumerate(lp)],
             [("GPIO25", 0), ("GPIO26", 1), ("GPIO27", 2), ("GND", 4)])
-    labels = ["5 V analog", "3.3 V digital", "clock", "data in", "data out", "select", "ready", "GND"]
-    kinds = ["p5", "p3", "sig", "sig", "sig", "sig", "sig", "gnd"]
-    for i in range(8):
-        s.wire([(ax + aw, row(i)), (nx, row(i))], kinds[i], labels[i])
+    jx = ax + aw + 40                           # AVDD and DVDD share the one 3V3 pin
+    s.wire([(ax + aw, row(0)), (jx, row(0)), (jx, row(1))], "p3", "3.3 V analog", lx=ax + aw + 8, ly=row(0) - 6,
+           anchor="start")
+    s.dot(jx, row(1), "p3")
+    labels = ["", "3.3 V", "SPI clock", "data in", "data out", "select", "ready", "GND"]
+    kinds = ["", "p3", "sig", "sig", "sig", "sig", "sig", "gnd"]
+    for i in range(1, 8):
+        s.wire([(ax + aw, row(i)), (nx, row(i))], kinds[i], labels[i], lx=(jx + nx) / 2 if i == 1 else None,
+               ly=row(i) - 6 if i == 1 else None)
     by = 92 + bh
     hy = 520
     s.box(nx, hy, nw, 70, "", "")
@@ -182,6 +187,61 @@ def figure_upgrade():
     s.note(nx + nw + 12, 485, "Check for a 5 V pull-up first")
     s.note(nx + nw + 12, 500, "(see the 3.3 V rules).")
     driver_side(s, nx + nw)
+    return s.render()
+
+
+def ads_pinmap():
+    """The purple ADS1220 board as printed, chip side up, both headers in board order,
+    each pin with where it goes. Matches the board in Ethan's photo (2026-11-24)."""
+    s = Svg(1190, 470, "ADS1220 board pin by pin, as printed, chip side up. Left header top to bottom: "
+                       "DRDY to ESP32 GPIO21, MISO to GPIO19, MOSI to GPIO23, SCLK to GPIO18, CS to GPIO22, "
+                       "CLK to GND, DVDD to 3V3, DGND to GND. Right header: AIN0 to the load cell signal wire, "
+                       "AIN1 to the R1 R2 midpoint, AIN2, AIN3, REFN0 and REFP0 not connected, AVDD to 3V3 and "
+                       "the bridge top, AGND to GND and the bridge bottom.")
+    bx, bw, by, bh = 430, 330, 40, 390
+    s.box(bx, by, bw, bh, "ADS1220 board", "as printed, chip side up")
+    cx, cy = bx + bw / 2, by + bh / 2 + 10
+    s.out.append(f'<rect class="chip" x="{cx - 34}" y="{cy - 34}" width="68" height="68" rx="3"/>')
+    s.out.append(f'<text class="chipt" x="{cx}" y="{cy + 4}" text-anchor="middle">ADS1220</text>')
+    top, pitch = 92, 42
+    left = [("DRDY", "ESP32 GPIO21", "data ready", "sig"),
+            ("MISO", "ESP32 GPIO19", "datasheet: DOUT", "sig"),
+            ("MOSI", "ESP32 GPIO23", "datasheet: DIN", "sig"),
+            ("SCLK", "ESP32 GPIO18", "the SPI clock", "sig"),
+            ("CS", "ESP32 GPIO22", "chip select", "sig"),
+            ("CLK", "ESP32 GND", "NOT GPIO18. Grounded = internal clock", "gnd"),
+            ("DVDD", "ESP32 3V3", "digital supply", "p3"),
+            ("DGND", "ESP32 GND", "", "gnd")]
+    right = [("AIN0", "cell signal wire", "4 wire cell: S+", "ana"),
+             ("AIN1", "R1 / R2 midpoint", "4 wire cell: S-", "ana"),
+             ("AIN2", "not connected", "", "nc"),
+             ("AIN3", "not connected", "", "nc"),
+             ("REFN0", "not connected", "firmware uses AVDD as reference", "nc"),
+             ("REFP0", "not connected", "", "nc"),
+             ("AVDD", "3V3, cell end 1, top of R1", "4 wire cell: E+", "p5"),
+             ("AGND", "GND, cell end 2, bottom of R2", "4 wire cell: E-", "gnd")]
+    lx, rx = bx + 16, bx + bw - 16
+    for i, (pin, to, note, k) in enumerate(left):
+        y = top + pitch * i
+        s.pin(lx, y, pin, "l")
+        end = 250
+        s.wire([(lx, y), (end, y)], k)
+        s.out.append(f'<text class="pc{" warn" if pin == "CLK" else ""}" x="{end - 8}" y="{y + 1}" text-anchor="end">{to}</text>')
+        if note:
+            s.out.append(f'<text class="wl{" warn" if pin == "CLK" else ""}" x="{end - 8}" y="{y + 15}" text-anchor="end">{note}</text>')
+    for i, (pin, to, note, k) in enumerate(right):
+        y = top + pitch * i
+        s.pin(rx, y, pin, "r")
+        end = 940
+        s.wire([(rx, y), (end, y)], k)
+        cls = "pc nc" if k == "nc" else "pc"
+        s.out.append(f'<text class="{cls}" x="{end + 8}" y="{y + 1}">{to}</text>')
+        if note:
+            s.out.append(f'<text class="wl" x="{end + 8}" y="{y + 15}">{note}</text>')
+    s.out.append(f'<text class="pt" x="250" y="56" text-anchor="end">To the ESP32</text>')
+    s.note(250, 72, "left header, digital side", anchor="end")
+    s.out.append(f'<text class="pt" x="948" y="56">To the load cell</text>')
+    s.note(948, 72, "right header, analog side")
     return s.render()
 
 
@@ -260,10 +320,16 @@ svg .pad{fill:var(--ink)}
 svg .w{fill:none;stroke:var(--ink);stroke-width:2.4;stroke-linecap:round;stroke-linejoin:round}
 svg .w.p5{stroke:var(--w-5v)} svg .w.p3{stroke:var(--w-3v)} svg .w.sig{stroke:var(--w-sig)} svg .w.ana{stroke:var(--w-ana)}
 svg .w.p24{stroke:var(--w-24)} svg .w.coil{stroke:var(--w-coil)} svg .w.opt{stroke-dasharray:7 5}
-svg .d{fill:var(--ink)} svg .d.p5{fill:var(--w-5v)} svg .d.ana{fill:var(--w-ana)}
+svg .d{fill:var(--ink)} svg .d.p5{fill:var(--w-5v)} svg .d.p3{fill:var(--w-3v)} svg .d.ana{fill:var(--w-ana)}
 svg .res{fill:var(--panel);stroke:var(--w-ana);stroke-width:2}
 svg .slot{fill:var(--panel);stroke:var(--rule);stroke-width:1.2}
 svg .knob{fill:var(--ink)}
+svg .chip{fill:var(--ink);opacity:.85}
+svg .chipt{font-size:10.5px;fill:var(--paper)}
+svg .pc{font-size:12.5px;font-weight:500}
+svg .pc.nc{fill:var(--muted);font-weight:400}
+svg .warn{fill:var(--flag);font-weight:600}
+svg .w.nc{stroke:var(--rule);stroke-dasharray:3 4}
 """
 
 LEGEND = """<div class="legend" aria-label="Wire colours">
@@ -315,18 +381,23 @@ def page():
         ["Motor coil B pair", "TB6600 <code>B+</code>, <code>B-</code>", "", SRC["tb"]],
     ]
     up_rows = [
-        ["Load cell <code>E+</code>", "ADS1220 <code>AVDD</code>", "Bridge runs from the 5 V analog supply", SRC["ads"]],
-        ["Load cell <code>E-</code>", "ADS1220 <code>AVSS</code>", "", SRC["ads"]],
-        ["Load cell <code>S+</code>", "ADS1220 <code>AIN0</code>", "Wire colours differ by maker. Use the cell's own sheet", SRC["ads"]],
-        ["Load cell <code>S-</code>", "ADS1220 <code>AIN1</code>", "", SRC["ads"]],
-        ["ADS1220 <code>AVDD</code>", "ESP32 <code>5V</code>", "Analog supply range 2.3 to 5.5 V. First confirm AVDD and DVDD are not joined on your board", SRC["ads"]],
-        ["ADS1220 <code>DVDD</code>", "ESP32 <code>3V3</code>", "Digital supply range 2.3 to 5.5 V. This sets the data lines to 3.3 V", SRC["ads"]],
-        ["ADS1220 <code>AVSS</code>, <code>DGND</code>, <code>CLK</code>", "ESP32 <code>GND</code>", "CLK to ground selects the internal clock", SRC["ads"]],
-        ["ADS1220 <code>SCLK</code>", "ESP32 <code>GPIO18</code>", "SPI mode 1", SRC["ads"]],
-        ["ADS1220 <code>DIN</code>", "ESP32 <code>GPIO23</code>", "", SRC["ads"]],
-        ["ADS1220 <code>DOUT</code>", "ESP32 <code>GPIO19</code>", "", SRC["ads"]],
+        ["ADS1220 <code>DRDY</code>", "ESP32 <code>GPIO21</code>", "Falls when a sample is ready. Unplug the HX711 from GPIO21 and GPIO22 first: only one ADC on those pins", SRC["ads"]],
+        ["ADS1220 <code>MISO</code> (datasheet <code>DOUT</code>)", "ESP32 <code>GPIO19</code>", "Data from the ADS1220 to the ESP32", SRC["ads"]],
+        ["ADS1220 <code>MOSI</code> (datasheet <code>DIN</code>)", "ESP32 <code>GPIO23</code>", "Data from the ESP32 to the ADS1220", SRC["ads"]],
+        ["ADS1220 <code>SCLK</code>", "ESP32 <code>GPIO18</code>", "The SPI clock, mode 1", SRC["ads"]],
         ["ADS1220 <code>CS</code>", "ESP32 <code>GPIO22</code>", "", SRC["ads"]],
-        ["ADS1220 <code>DRDY</code>", "ESP32 <code>GPIO21</code>", "Falls when a sample is ready", SRC["ads"]],
+        ["ADS1220 <code>CLK</code>", "ESP32 <code>GND</code>", "<b>Not GPIO18.</b> CLK is an external clock input; the datasheet says connect it to DGND when unused, which runs the internal clock", SRC["ads"]],
+        ["ADS1220 <code>DVDD</code>", "ESP32 <code>3V3</code>", "Digital supply. Sets the data lines to 3.3 V", SRC["ads"]],
+        ["ADS1220 <code>DGND</code>", "ESP32 <code>GND</code>", "", SRC["ads"]],
+        ["ADS1220 <code>AVDD</code>", "ESP32 <code>3V3</code>", "Analog supply and the reference (the firmware measures against AVDD). Same 3V3 as DVDD", SRC["ads"]],
+        ["ADS1220 <code>AGND</code> (datasheet <code>AVSS</code>)", "ESP32 <code>GND</code>", "", SRC["ads"]],
+        ["ADS1220 <code>AIN2</code>, <code>AIN3</code>, <code>REFN0</code>, <code>REFP0</code>", "Nothing", "Leave open", SRC["ads"]],
+        ["Today's 50 kg cell: signal wire", "ADS1220 <code>AIN0</code>", "The wire that reads about 1 k to each of the other two", SRC["cell"]],
+        ["Today's cell: end 1, top of R1", "ADS1220 <code>AVDD</code>", "Same bridge as drawing 1, moved from the HX711", SRC["cell"]],
+        ["Today's cell: end 2, bottom of R2", "ADS1220 <code>AGND</code>", "", SRC["cell"]],
+        ["R1 and R2 junction", "ADS1220 <code>AIN1</code>", "", SRC["cell"]],
+        ["10 kg 4 wire cell <code>S+</code>, <code>S-</code>", "ADS1220 <code>AIN0</code>, <code>AIN1</code>", "Instead of the four rows above. Wire colours differ by maker", SRC["ads"]],
+        ["10 kg cell <code>E+</code>, <code>E-</code>", "ADS1220 <code>AVDD</code>, <code>AGND</code>", "", SRC["ads"]],
         ["Hall module <code>+</code>, <code>-</code>", "ESP32 <code>5V</code>, <code>GND</code>", "Sensor supply range 4.5 to 24 V", SRC["hall"]],
         ["Hall module <code>S</code>", "ESP32 <code>GPIO33</code>", "Open collector output. Must not be pulled up to 5 V", SRC["hall"]],
         ["TB6600, motor, supply", "Same as the first drawing", "", SRC["tb"]],
@@ -339,8 +410,8 @@ def page():
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;600&family=IBM+Plex+Sans+Condensed:wght@600&display=swap" rel="stylesheet">
 <style>{CSS}</style></head><body><div class="sheet">
 <header><h1>Shock Dyno Wiring</h1>
-<p class="meta">RC shock dyno on the Inland ESP32-WROOM-32D board, firmware <code>shock_dyno_esp32.ino</code>. Drawing 1 is the hardware on the bench today. Drawing 2 is the upgrade. The boxes are schematic: pin order on the page is not pin order on the board. A pin shown as <code>GPIO25</code> may be printed on the board as 25, D25, IO25 or G25. The Arduino Nano version of this page is kept in the repo as <code>dyno/docs/wiring_nano.html</code>.</p>
-<div class="flag"><p><b>3.3 V board.</b> No ESP32 pin may see more than 3.6 V. The HX711 and the digital side of the ADS1220 are powered from the <code>3V3</code> pin for that reason.</p></div>
+<p class="meta">RC shock dyno on the Inland ESP32-WROOM-32D board, firmware <code>shock_dyno_esp32.ino</code>. Drawing 1 is the HX711 setup. Drawing 2 is the ADS1220 setup, and the picture under it shows the purple ADS1220 board pin by pin in its printed order. Drawings 1 and 2 are schematic: pin order there is not pin order on the board. A pin shown as <code>GPIO25</code> may be printed on the board as 25, D25, IO25 or G25. The Arduino Nano version of this page is kept in the repo as <code>dyno/docs/wiring_nano.html</code>.</p>
+<div class="flag"><p><b>3.3 V board.</b> No ESP32 pin may see more than 3.6 V. The HX711 and the ADS1220 (both supplies) are powered from the <code>3V3</code> pin for that reason.</p></div>
 </header>
 
 <section><h2>1. Today: HX711, 50 kg half bridge, TB6600</h2>
@@ -354,7 +425,7 @@ def page():
 <div class="grid">
 <div class="card"><h3>3.3 V rules</h3>
 <ul><li>HX711 <code>VCC</code> goes to <code>3V3</code>, never to <code>5V</code>.</li>
-<li>ADS1220: meter between its <code>AVDD</code> and <code>DVDD</code> pads before wiring. If they read 0 ohms they are joined on the board, so power both from <code>3V3</code>.</li>
+<li>ADS1220: <code>AVDD</code> and <code>DVDD</code> both go to <code>3V3</code>, so it does not matter whether the board joins them.</li>
 <li>Hall module: meter between <code>S</code> and <code>+</code>. About 10 k means it has a pull-up to its supply. Then add a 20 k resistor from <code>S</code> to <code>GND</code>, which holds the signal at 3.3 V.</li>
 <li>Thermistor divider runs from <code>3V3</code>, into <code>GPIO34</code>.</li></ul>
 <p class="meta">Pin voltage limit from the {SRC["esp"]}.</p></div>
@@ -383,22 +454,25 @@ def page():
 <div class="flag"><p><b>Order of power.</b> Wire everything with both supplies off. Plug in USB first and check the load cell reading. Switch on 24 V last. Never unplug a motor wire while 24 V is on.</p></div>
 </section>
 
-<section><h2>2. Upgrade: ADS1220, full bridge cell, index sensor</h2>
+<section><h2>2. ADS1220 (today's cell or the 10 kg cell), index sensor</h2>
 <figure><div class="draw">{figure_upgrade()}</div>{LEGEND}
-<figcaption>The ADS1220 replaces the HX711 and reads a 4 wire load cell at 1000 samples per second over SPI. Its analog side and the load cell run on 5 V for the largest signal, and its digital side runs on 3.3 V to match the ESP32. A hall sensor on the crank gives one pulse per rev so skipped steps get caught. The driver, motor and supply wiring does not change.</figcaption></figure>
+<figcaption>The ADS1220 replaces the HX711 and reads the load cell at 1000 samples per second over SPI. Both its supplies run on 3.3 V from the ESP32. Drawn with the 4 wire 10 kg cell; today's 3 wire cell and two resistors connect as in the wire list. <code>AVDD</code> and <code>AGND</code> show on both sides of the ADS1220 box but are one pin each on the board. A hall sensor on the crank gives one pulse per rev so skipped steps get caught. The driver, motor and supply wiring does not change.</figcaption></figure>
+<figure><div class="draw">{ads_pinmap()}</div>
+<figcaption>The purple ADS1220 board as printed, chip side up, both headers top to bottom. Two names differ from the datasheet: <code>MISO</code> is <code>DOUT</code>, <code>MOSI</code> is <code>DIN</code>, and <code>AGND</code> is <code>AVSS</code>. Do not mix up <code>CLK</code> (to ground) and <code>SCLK</code> (to GPIO18).</figcaption></figure>
 <h3>Wire list</h3>
 {table(["From", "To", "Check", "Source"], up_rows)}
-<p>The board has one <code>5V</code> pin and one <code>3V3</code> pin. Where several wires share a pin, join them on a terminal block or a soldered splice. In the firmware set <code>ADC_TYPE 2</code> and <code>USE_INDEX 1</code>.</p>
+<p>The board has one <code>5V</code> pin and one <code>3V3</code> pin. Where several wires share a pin, join them on a terminal block, a breadboard rail or a soldered splice. In the firmware set <code>ADC_TYPE 2</code> (and <code>USE_INDEX 1</code> once the hall sensor is fitted).</p>
+<div class="flag"><p><b>5 V on AVDD later?</b> It gives 1.5 times the signal, worth it only with the 10 kg cell. Do it only if the meter reads open between the board's <code>AVDD</code> and <code>DVDD</code> pins: if the board joins them, 5 V on AVDD feeds the ESP32's 3.3 V rail and can kill it.</p></div>
+<p>First check after wiring: <code>Check connection</code> in the window should print <code>REG 0E C4 C0 00</code> and about 1000 samples/s. A raw reading stuck near 8,388,607 or -8,388,608 means the bridge is out of balance (R1 and R2 not matched, or a wire on the wrong pin).</p>
 </section>
 
 <section><h2>What is not settled yet</h2>
 <ul>
 <li>TB6600 on 3.3 V signals. DFRobot lists 3.3 to 24 V control signals, and the manual asks for more than 5 mA from the controller. At 3.3 V the current is near that minimum. If the motor does not move or loses steps at speed, put a 74HCT125 buffer chip (powered from 5 V) between the ESP32 and <code>PUL+</code>, <code>DIR+</code>.</li>
 <li>HX711 on 3.3 V. The chip runs from 2.6 to 5.5 V, but the datasheet wants its bridge supply set at least 0.1 V below the board supply, and stock boards set it near 4.3 V. On 3.3 V it works out of that spec with a smaller, less steady bridge voltage. Calibrate again after the change. See {SRC["hx33"]}.</li>
-<li>The ESP32 counts its own step pulses by reading the <code>GPIO25</code> pin back inside the chip. This compiles and links, and has not run on hardware. If <code>dyno.py</code> reports a step counter error, set <code>PIN_STEP_SENSE</code> to 32 in the firmware and add a jumper from <code>GPIO25</code> to <code>GPIO32</code>.</li>
 <li>The TB6600 manual gives no maximum pulse rate. The firmware uses 50 % duty pulses and caps them at 20,000 per second as a cautious choice.</li>
 <li>The TB6600 manual says the motor goes free when EN is active, but not which level is active. The firmware assumes <code>GPIO27</code> high means motor off. If the motor never holds, leave <code>EN+</code> and <code>EN-</code> unconnected.</li>
-<li>The printed label order on your HX711 board, ADS1220 board and ESP32 board was not checked. Go by the label next to each pad.</li>
+<li>The printed label order on the HX711 board and the ESP32 board was not checked. Go by the label next to each pad. The ADS1220 picture matches the purple board in the photo from 2026-11-24.</li>
 <li>No source rates the 50 kg cell for pulling as well as pushing. Treat rebound readings on this cell as a functional check only.</li>
 </ul></section>
 </div></body></html>"""
