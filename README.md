@@ -24,7 +24,7 @@ Electronics and code for the 1/10 scale shock dyno: a NEMA 17 turns an eccentric
 - **ADS1220 instead of the HX711:** wire it from drawing 2, set `ADC_TYPE 2` (keep `USE_INDEX 0` until the hall sensor is fitted). `G` in the Serial Monitor must answer `REG 0E C4 C0 00`.
 - **Cam:** `dyno.py` assumes the shaft moves as a pure sine. In a flat-faced yoke slot that is exact only for a plain circle with the bore off centre; the disc diameter does not matter, the offset sets the stroke. Set `crank_radius_mm` in `dyno_config.json` to the offset (6.0). A profile from `CAMGenerator.m` in the slot would bind or rattle by 2.4 mm and read speeds about 10 % off. The disc must be locked to the shaft (D-flat, set screw or clamp): the code takes disc angle = motor angle. Slot clearance shows up as lost motion at the stroke ends.
 
-Firmware settings for this setup are the defaults: `ADC_TYPE 1`, `MICROSTEPS 8`, `USE_INDEX 0`, `USE_BLUETOOTH 0`. Set `HX711_SPS` to 10 if the board's RATE pin has not been changed to 80.
+Firmware settings for this setup are the defaults: `ADC_TYPE 1`, `MICROSTEPS 8`, `USE_INDEX 0`, `USE_BLUETOOTH 0`. Set `HX711_SPS` to 10 if the board's RATE pin has not been changed to 80. (A stock green board runs at 10. The window and the script time the ADC when they connect and warn if the sketch's number is wrong; they use the measured rate either way.)
 
 ## 2. Windows setup (once)
 
@@ -50,11 +50,13 @@ Double-click `dyno_gui.bat`. The first time it installs PySide6 and matplotlib (
 |---|---|
 | Top bar | Port, Connect, what the board reports, **Check connection**, **Board test**, and the red **STOP**. |
 | **STOP** (or the Esc key) | Stops the motor at once and turns the driver off, whatever is running, including a test sweep. |
-| Jog the motor | Set a peak shaft speed (box or slider; it shows rev/s and rpm), **Run at this speed**, **Ramp to a stop**, Reverse. While the motor turns the PC watchdog is armed: if the window freezes or crashes, the dyno stops itself within 2 s. Closing the window stops the motor too. |
+| Jog the motor | Set a peak shaft speed (box or slider; it shows rev/s and rpm), **Run at this speed**, **Ramp to a stop**, Reverse. While the motor turns the PC watchdog is armed: if the window freezes or crashes, the dyno stops itself within 2 s and the log says so. Closing the window stops the motor too. After a stop the motor ramps down, then the driver switches off so the motor stays cool. Reverse waits for the ramp-down to finish (the firmware refuses a direction change while the crank turns). Zero, Calibrate and Board test are refused while the motor turns. |
 | Load cell | Big force readout, **Live view** (force vs time plot, last 10 s), **Zero**, **Calibrate...** (a step-by-step dialog with known masses). Before calibrating it shows raw counts. |
 | Test sweep | Name, speeds, a note, then **Run test sweep**. The progress bar counts the speeds; the force vs speed plot fills in when it finishes, with compression and rebound damping in N·s/m and lb·s/in. Files are saved in `runs` exactly as from the menu. |
 | Open a saved run... / Show files | Plot any earlier run folder again, or open the folder with its CSV, MATLAB table and plot. |
 | Log (bottom right) | Everything the dyno and the script report. |
+
+**Yellow note under the top bar:** the load cell ADC is running at a different rate than the sketch says (usually a stock HX711 at 10 samples/s with `HX711_SPS 80`). Everything still works on the measured rate; fix the sketch (or do the RATE pin change) when convenient. At 10 samples/s damping reads low above about 0.02 m/s.
 
 **Dev mode:** with only the ESP32 on USB, a yellow bar says no load cell board is answering. Jog, Check connection and Board test work; the load cell buttons and test sweeps are greyed out (hover for why).
 
@@ -86,7 +88,7 @@ The menu:
 7. Board test: the ESP32 sends step pulses and counts them back (nothing needs wiring)
 
 Q quits and turns the motor driver off. Ctrl+C stops the motor from anywhere. Results go in a `runs` folder next to `dyno.py`.
-While jogging the PC watchdog is not active (it only runs while data streams), so stop the motor before walking away.
+While jogging in the text menu the PC watchdog is not active (it only runs while data streams), so stop the motor before walking away. The window's jog does arm it.
 
 **Only the ESP32 plugged in (dev mode)**
 
@@ -160,7 +162,8 @@ How the numbers are made:
 
 ## 8. Limits of today's setup
 
-- The HX711 gives 80 samples per second at best, and its filter delays the signal. The script therefore defaults to 0.20 m/s top speed. In simulation at those speeds, rebound damping read about 8 percent low.
+- The HX711 gives 80 samples per second at best, and its filter delays the signal. The script therefore defaults to 0.20 m/s top speed. In simulation at those speeds, rebound damping read about 5 to 8 percent low. At 10 samples/s (stock board) it reads about 25 percent low by 0.06 m/s.
+- Sweep speeds are nudged by up to 4 percent when needed so the ADC samples land at different crank angles each revolution (the run's log says when). Results always report the speed actually run.
 - The 50 kg cell works at a few percent of its range and is not rated for pulling. Use this setup to prove the chain works. Do not publish numbers from it.
 - On 3.3 V the HX711 runs its bridge supply outside the datasheet's regulator margin. Expect a little more noise than on 5 V.
 - Without an index sensor nothing detects a skipped step during a run. `--check-slip` catches it afterwards.
@@ -170,8 +173,8 @@ How the numbers are made:
 ## 9. Upgrade path
 
 1. 10 kg tension and compression load cell, ADS1220 board, wired as drawing 2. Set `ADC_TYPE 2`.
-2. Hall sensor and magnet on the crank. Set `USE_INDEX 1`. Run `py dyno.py phase` once.
-3. Default speeds then go to 0.50 m/s. Reaching it with the 6 mm offset takes 13.3 rev/s (800 rpm): that needs 4 microsteps (S1 ON, S2 OFF, S3 OFF and `MICROSTEPS 4`) and a motor that holds torque near 800 rpm.
+2. Hall sensor and magnet on the crank. Set `USE_INDEX 1`. Run `py dyno.py phase` once from Command Prompt (the window has no button for it yet). Without it, runs with the index sensor use a 0 degree offset and split compression and rebound wrongly. Without an index sensor every run finds the offset itself, so this step is not needed today.
+3. Default speeds then go to 0.45 m/s, just under the 0.47 m/s firmware cap. 0.5 m/s with the 6 mm offset takes 13.3 rev/s (800 rpm): that needs 4 microsteps (S1 ON, S2 OFF, S3 OFF and `MICROSTEPS 4`) and a motor that holds torque near 800 rpm.
 
 ## 10. Serial commands
 

@@ -62,7 +62,7 @@ DEFAULT_CONFIG = {
 }
 
 # peak shaft speeds, m/s. The HX711 is too slow for the upper range.
-DEFAULT_SPEEDS = {"ads1220": "0.02,0.05,0.10,0.15,0.20,0.30,0.40,0.50",
+DEFAULT_SPEEDS = {"ads1220": "0.02,0.05,0.10,0.15,0.20,0.30,0.40,0.45",
                   "hx711": "0.02,0.04,0.06,0.08,0.10,0.15,0.20"}
 
 
@@ -77,15 +77,38 @@ def adc_latency_s(cfg):
     return (1.75 if cfg.get("_adc_type") == "hx711" else 0.5) / sps
 
 
-def desync(rps, sps):
-    """Nudge the crank speed so ADC samples do not land on the same crank
-    angles every revolution (matters for the slow HX711)."""
-    for _ in range(6):
-        ratio = sps / rps
+def desync(rps, sps, lo=0.0, hi=float("inf")):
+    """Nudge the crank speed (4 % at most) so ADC samples do not land on the same few
+    crank angles every revolution. Only matters with few samples per revolution, and
+    only works with the measured sample rate (Dyno.measure_sps): the ADC's own clock
+    is often a few percent off what the sketch says."""
+    if sps / rps > 150:
+        return rps
+    for pct in (0, 0.5, -0.5, 1, -1, 1.5, -1.5, 2, -2, 2.5, -2.5, 3, -3, 3.5, -3.5, 4, -4):
+        r = rps * (1 + pct / 100.0)
+        if not lo <= r <= hi:
+            continue
+        ratio = sps / r
         if all(abs(ratio * k - round(ratio * k)) > 0.04 for k in (1, 2, 3)):
-            break
-        rps *= 1.031
+            return r
     return rps
+
+
+def raw_repeats(sps):
+    """How many 128-sample R readings to average: about 4 s of data, 1 to 8 readings."""
+    return max(1, min(8, round(4 * sps / 128)))
+
+
+def rate_note(d):
+    """A warning when the measured ADC rate is far from what the sketch says, else None."""
+    real, nominal = d.rate(), d.info["sps"]
+    if abs(real / nominal - 1) <= 0.25:
+        return None
+    fix = ""
+    if d.info.get("type") == "hx711":
+        fix = f" Set HX711_SPS to {10 if real < 30 else 80} in the sketch and upload again."
+    return (f"The load cell ADC runs at {real:.1f} samples/s, not the {nominal:.0f} the sketch says.{fix} "
+            "Results use the measured rate either way.")
 
 
 class DynoError(RuntimeError):
@@ -261,6 +284,9 @@ class SimLink:
             self.homed = True
             self._say("HOMED" if t["idx"] else "HOMED MANUAL")
         elif c == "D":
+            if self.rps > 0:                       # like the firmware: not while pulses run
+                self._say("ERR stop first")
+                return
             self.dir = -1 if ln[1:2] == "0" else 1
             self._say("OK")
         elif c == "V":
@@ -381,6 +407,10 @@ class Dyno:
     def identify(self, require_adc=True):
         # The board restarts when the port opens and prints a start-up line ("DYNO2 ready"
         # or "DYNO2 ERR ..."). If that line arrives after the first "?", ask again.
+        # If it did NOT restart, an earlier session may have left it streaming or turning:
+        # X and S0 first stop both (each answers OK, which cmd skips).
+        self.link.write(b"X\nS0\n")
+        self.drain(0.2)
         for attempt in range(2):
             try:
                 s = self.cmd("?", "DYNO2 spr", timeout=4.0)
@@ -415,10 +445,61 @@ class Dyno:
             out[k] = int(v, 16) if k == "flags" else float(v)
         return out
 
+    def rate(self):
+        """ADC samples per second: measured if known, else what the firmware says."""
+        return self.info.get("sps_real") or self.info["sps"]
+
+    def measure_sps(self, seconds=2.0):
+        """Time the ADC from the firmware's packet timestamps (stream must be off, motor
+        stopped). Its clock can be several percent off, and a stock HX711 board runs at
+        10 samples/s whatever the sketch says."""
+        nominal = self.info["sps"]
+        rows, n = [], 0
+        t0 = time.time()
+        self.stream_on()
+        try:
+            while True:
+                if self.link.realtime:
+                    if time.time() - t0 > seconds:
+                        break
+                elif n >= seconds * nominal:
+                    break
+                pk = self.packets()
+                if len(pk):
+                    rows.append(pk)
+                    n += len(pk)
+        finally:
+            self.stream_off()
+        if n < 10:
+            return nominal
+        pk = np.concatenate(rows)[2:]                     # the first packets can be stale
+        ticks = float(np.sum(np.diff(pk[:, 1]) % 65536))  # 4 us per tick
+        samples = float(np.sum(np.diff(pk[:, 0]) % 256))  # counts any dropped packets too
+        if ticks <= 0:
+            return nominal
+        sps = samples / (ticks * 4e-6)
+        if not 0.05 * nominal < sps < 20 * nominal:
+            return nominal
+        self.info["sps_real"] = sps
+        return sps
+
+    def wait_stopped(self, timeout=15.0):
+        """After V0 the firmware ramps down, and refuses D until the crank has stopped.
+        Stream must be off."""
+        t0 = time.time()
+        while self.status()["rps"] > 0:
+            if time.time() - t0 > timeout:
+                raise DynoError("The crank did not stop. Press STOP (or X).")
+            if self.link.realtime:
+                time.sleep(0.1)
+
     def raw(self, repeats=4):
+        # 128 samples per R. A stock HX711 board does 10/s even when the sketch says 80.
+        slowest = 10.0 if self.info.get("type") == "hx711" else self.rate()
+        timeout = 3.0 + 1.3 * 128 / slowest
         vals, lo, hi = [], [], []
         for _ in range(repeats):
-            p = self.cmd("R", "RAW").split()
+            p = self.cmd("R", "RAW", timeout=timeout).split()
             vals.append(float(p[1]))
             lo.append(float(p[2]))
             hi.append(float(p[3]))
@@ -927,7 +1008,7 @@ def open_dyno(args, cfg):
     link = d.link
     cfg = dict(cfg)
     cfg["_adc_type"] = d.info["type"]
-    cfg["_adc_sps"] = d.info["sps"]
+    cfg["_adc_sps"] = d.rate()
     if args.sim:                       # the fake dyno brings its own calibration
         t = link.t
         cfg.update({"counts_per_newton": t["counts_per_newton"], "tare_counts": t["tare"],
@@ -953,7 +1034,7 @@ def measure_phase(d, cfg, rps, cycles):
     """Run forward then reverse at one speed and return the crank angle of
     full extension, in degrees after the home position."""
     spr = d.info["spr"]
-    rps = desync(rps, d.info["sps"])
+    rps = desync(rps, d.rate(), d.info["minrps"], d.info["maxrps"])
     rows = {}
     for name, dcmd in (("forward", "D1"), ("reverse", "D0")):
         d.cmd(dcmd, "OK")
@@ -978,8 +1059,13 @@ def cmd_info(args, cfg):
     if not i.get("adc"):
         print("Load cell ADC: not answering. Fine if no load cell board is wired yet (dev mode).")
         return
-    print("ADC check:", d.cmd("G", "REG"), "(an ADS1220 should say REG 0E C4 C0 00)")
-    mean, lo, hi = d.raw(2)
+    print("ADC check:", d.cmd("G", "REG") + ("   (should be REG 0E C4 C0 00)" if i["type"] == "ads1220" else ""))
+    d.measure_sps()
+    print(f"ADC rate measured: {d.rate():.1f} samples/s (the sketch says {i['sps']:.0f})")
+    note = rate_note(d)
+    if note:
+        print("NOTE: " + note)
+    mean, lo, hi = d.raw(raw_repeats(d.rate()))
     print(f"Raw load cell reading {mean:.0f} counts, noise {hi - lo:.0f} counts peak to peak")
     t = d.temperature(cfg)
     if t is not None:
@@ -1068,7 +1154,8 @@ def cmd_monitor(args, cfg):
 def cmd_calibrate(args, cfg):
     d, cfg = open_dyno(args, cfg)
     input("Take all load off the cell (no shock attached), then press Enter...")
-    tare, lo, hi = d.raw(8)
+    reps = raw_repeats(d.rate())
+    tare, lo, hi = d.raw(reps)
     print(f"Zero = {tare:.0f} counts (noise {hi - lo:.0f} p-p)")
     way = ""
     while way not in ("r", "c"):
@@ -1079,7 +1166,7 @@ def cmd_calibrate(args, cfg):
         s = input("Known mass in grams (blank to finish): ").strip()
         if not s:
             break
-        mean, lo, hi = d.raw(8)
+        mean, lo, hi = d.raw(reps)
         pts.append((float(s) / 1000.0 * G, mean - tare))
         print(f"   {float(s):.1f} g -> {mean - tare:+.0f} counts")
     if not pts:
@@ -1148,7 +1235,17 @@ def cmd_run(args, cfg):
     if cfg.get("counts_per_newton") in (None, 0):
         raise DynoError("Not calibrated yet. Run: python dyno.py calibrate")
     spr = d.info["spr"]
-    sps = d.info["sps"]
+    if "sps_real" not in d.info:
+        d.measure_sps()                    # the real ADC rate sets the speed nudges and the delay
+    sps = d.rate()
+    cfg["_adc_sps"] = sps
+    note = rate_note(d)
+    if note:
+        print("NOTE: " + note)
+    if sps < 40:
+        print(f"The ADC gives only {sps:.0f} samples/s. Each speed takes a while, and the force is "
+              "smoothed so much that damping reads low above about 0.02 m/s. Do the HX711 RATE pin "
+              "change (80 samples/s) before trusting the numbers.")
     has_index = bool(d.info.get("idx"))
     r = cfg["crank_radius_mm"] / 1000.0
     speeds = sorted(float(q) for q in (args.speeds or DEFAULT_SPEEDS[d.info["type"]]).split(","))
@@ -1161,7 +1258,7 @@ def cmd_run(args, cfg):
         if rps < d.info["minrps"]:
             print(f"Skipping {v} m/s: below the slowest crank speed.")
             continue
-        plan.append((v, desync(rps, sps)))
+        plan.append((v, desync(rps, sps, d.info["minrps"], d.info["maxrps"])))
     if not plan:
         raise DynoError("No speeds left to run.")
 
@@ -1183,7 +1280,9 @@ def cmd_run(args, cfg):
         d.stream_on()
         for v, rps in plan:
             n = int(min(200, max(5, math.ceil(2.5 * rps), math.ceil(900.0 * rps / sps))))
-            print(f"  {v:.3f} m/s  ({rps:.2f} rev/s, {n} cycles)")
+            nudge = rps * 2 * math.pi * r / v - 1
+            print(f"  {v:.3f} m/s  ({rps:.2f} rev/s, {n} cycles"
+                  + (f", {100 * nudge:+.1f}% so samples spread round the crank)" if abs(nudge) > 0.001 else ")"))
             rows, dropped = d.record_stage(rps, n, 1 if rps < 1 else 3, cfg)
             if dropped:
                 print("    note: some samples were lost on the way to the PC")
@@ -1274,7 +1373,7 @@ def _key():
 def menu_zero(d, cfg, args, counts=None):
     """Make the present reading the new zero and save it."""
     if counts is None:
-        counts, lo, hi = d.raw(8)
+        counts, lo, hi = d.raw(raw_repeats(d.rate()))
     cfg["tare_counts"] = float(counts)
     print(f"Zeroed at {counts:.0f} counts.")
     if not args.sim:
@@ -1336,6 +1435,7 @@ def menu_jog(d, cfg):
                     if rps:
                         print("Stop first: type 0.")
                         continue
+                    d.wait_stopped()                   # the crank may still be ramping down
                     reverse = not reverse
                     d.cmd("D0" if reverse else "D1", "OK")
                     continue
@@ -1401,6 +1501,11 @@ def cmd_menu(args, cfg):
     args.allow_no_adc = True                  # a bare board opens in dev mode
     d, _ = open_dyno(args, cfg)               # one connection for the whole session
     args.session = d
+    if d.info.get("adc"):
+        d.measure_sps()
+        note = rate_note(d)
+        if note:
+            print("NOTE: " + note)
     items = [("1", "Check the connection"),
              ("2", "Live force readout (zero it from here too)"),
              ("3", "Zero the load cell now"),

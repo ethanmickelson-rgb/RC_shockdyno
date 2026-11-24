@@ -47,7 +47,10 @@ STAGE_LINE = re.compile(r"^\s+\d+\.\d+ m/s\s+\(\d")
 # ----------------------------------------------------------------------------
 
 class StopLink:
-    """Wraps the link so STOP interrupts anything the worker is in the middle of."""
+    """Wraps the link so STOP interrupts anything the worker is in the middle of, and
+    nothing but the stop commands goes out once STOP is pressed."""
+
+    ALLOWED = (b"X\n", b"S0\n")
 
     def __init__(self, inner, stop):
         self._inner = inner
@@ -60,6 +63,11 @@ class StopLink:
         if self._stop.is_set():
             raise KeyboardInterrupt
         return self._inner.read()
+
+    def write(self, data):
+        if self._stop.is_set() and data not in self.ALLOWED:
+            raise KeyboardInterrupt
+        return self._inner.write(data)
 
 
 class LogStream(io.TextIOBase):
@@ -115,9 +123,11 @@ class Worker(QtCore.QThread):
         self.rps = 0.0
         self.streaming = False
         self.quitting = False
-        self.release_at = None
+        self.release_pending = False   # turn the driver off once the crank has stopped
+        self.hostlost = False
         self.next_status = 0.0
-        self.last_sim = None
+        self.sim_clock = 0.0
+        self.sim_acc = 0.0
         self.run_total = 0
         self.run_done = 0
 
@@ -165,11 +175,16 @@ class Worker(QtCore.QThread):
                     self.close_link()
                     self.disconnected.emit("Lost the connection")
                     msg = "Lost the connection to the dyno. Check the USB cable, then press Connect.\n\n" + msg
+                elif not isinstance(e, D.DynoError) and self.d is not None:
+                    try:                               # unexpected: never leave the motor turning
+                        self.after_stop("Motor off after an unexpected error.")
+                    except Exception:
+                        pass
                 self.result.emit("error", msg)
                 self.busy.emit("")
         self.close_link()
 
-    def after_stop(self):
+    def after_stop(self, text="STOPPED. Motor off."):
         self.stop.clear()
         if self.d is not None:
             self.d.abort()
@@ -177,8 +192,9 @@ class Worker(QtCore.QThread):
         self.streaming = False
         self.rps = 0.0
         self.live = False
+        self.release_pending = False          # X has already turned the driver off
         self.run_total = 0
-        self.log.emit("STOPPED. Motor off.")
+        self.log.emit(text)
         self.result.emit("stopped", None)
         self.busy.emit("")
 
@@ -188,58 +204,77 @@ class Worker(QtCore.QThread):
         if adc and not self.d.info.get("adc"):
             raise D.DynoError("Needs the load cell board, which is not answering.")
 
-    def reload_cfg(self):
-        _, self.cfg = D.open_dyno(self.args, D.load_config(self.config_path))
-        self.config.emit(dict(self.cfg))
-
     # --- stream on while live view is wanted or the motor turns (keeps the PC watchdog armed) ---
+    def start_stream(self):
+        self.d.stream_on()
+        self.streaming = True
+        self.hostlost = False                 # the firmware clears its lost-PC flag on S1
+
+    def stop_stream(self):
+        self.d.stream_off()
+        self.streaming = False
+
     def sync_stream(self):
         want = self.live or self.rps > 0
         if want and not self.streaming:
-            self.d.stream_on()
-            self.streaming = True
-            self.last_sim = time.time()
+            self.start_stream()
         elif not want and self.streaming:
-            self.d.stream_off()
-            self.streaming = False
+            self.stop_stream()
 
     @contextlib.contextmanager
     def quiet(self):
-        """Text commands only work with the stream off."""
+        """Text commands only work with the stream off. The PC watchdog only guards the
+        motor while the stream is on, so these are refused while the motor turns."""
+        if self.rps > 0:
+            raise D.DynoError("Stop the motor first.")
         was = self.streaming
         if was:
-            self.d.stream_off()
-            self.streaming = False
+            self.stop_stream()
         try:
             yield
         finally:
             if was and self.d is not None:
-                self.d.stream_on()
-                self.streaming = True
+                self.start_stream()
+
+    def sim_tick(self):
+        """The simulator only moves when told to: keep it in step with the clock."""
+        now = time.time()
+        self.sim_acc += min(now - self.sim_clock, 1.0) * self.d.rate()
+        self.sim_clock = now
+        n = int(self.sim_acc)
+        self.sim_acc -= n
+        if n:
+            self.d.link._advance(n)
+        return n
 
     def idle(self):
         d = self.d
+        n = 1 if d.link.realtime else self.sim_tick()
         if self.streaming:
-            if not d.link.realtime:                  # simulator: move it on in real time
-                now = time.time()
-                n = max(1, int((now - self.last_sim) * d.info["sps"]))
-                self.last_sim = now
-                d.link._advance(n)
-            pk = d.packets()
-            if len(pk) and d.info.get("adc"):
-                self.samples.emit(pk[:, 3].copy())
-                if int(np.bitwise_or.reduce(pk[:, 5])) & D.FL_HOSTLOST:
-                    self.log.emit("The dyno stopped itself: it lost contact with the PC.")
+            pk = d.packets() if n else []
+            if len(pk):
+                if d.info.get("adc"):
+                    self.samples.emit(pk[:, 3].copy())
+                if int(np.bitwise_or.reduce(pk[:, 5])) & D.FL_HOSTLOST and not self.hostlost:
+                    self.hostlost = True
+                    self.log.emit("The dyno stopped the motor by itself: it heard nothing from the PC "
+                                  "for 2 s (the window was frozen or the PC was busy).")
+                    if self.rps:
+                        self.rps = 0.0
+                        self.release_pending = True
+                        self.result.emit("halted", None)
+                        self.sync_stream()
             else:
                 time.sleep(0.01)
             return
         now = time.time()
-        if self.release_at and now > self.release_at:
-            self.release_at = None
-            d.cmd("E0", "OK")                       # motor has stopped: let it go cool
         if now > self.next_status:
             self.next_status = now + 1.0
-            self.status.emit(d.status())
+            st = d.status()
+            self.status.emit(st)
+            if self.release_pending and st.get("rps", 0) == 0:
+                self.release_pending = False
+                d.cmd("E0", "OK")               # crank has stopped: driver off so the motor stays cool
 
     # --- requests ---
     def do_connect(self, port=None, sim=None):
@@ -257,7 +292,20 @@ class Worker(QtCore.QThread):
         d.link = StopLink(d.link, self.stop)
         args.session = d
         self.d, self.args, self.cfg = d, args, cfg
+        self.sim_clock, self.sim_acc = time.time(), 0.0
+        self.release_pending = False
+        note = None
+        if d.info.get("adc"):
+            self.busy.emit("Connecting: timing the load cell ADC...")
+            d.measure_sps()
+            cfg["_adc_sps"] = d.rate()
+            self.log.emit(f"Load cell ADC: {d.info['type']}, measured {d.rate():.1f} samples/s.")
+            note = D.rate_note(d)
+            if note:
+                self.log.emit("NOTE: " + note)
         info = dict(d.info)
+        info["rate"] = d.rate()
+        info["note"] = note
         info["port"] = "simulator" if self.sim else (getattr(d.link, "ser", None) and d.link.ser.port)
         self.config.emit(dict(cfg))
         self.connected.emit(info)
@@ -278,6 +326,7 @@ class Worker(QtCore.QThread):
         self.streaming = False
         self.rps = 0.0
         self.live = False
+        self.release_pending = False
 
     def do_estop(self):
         if self.stop.is_set():
@@ -296,36 +345,37 @@ class Worker(QtCore.QThread):
             return self.do_jog_stop()
         rps = min(max(rps, self.d.info["minrps"]), self.d.info["maxrps"])
         self.rps = rps
-        self.release_at = None
-        self.sync_stream()
+        self.release_pending = False
+        self.sync_stream()                    # stream first: the watchdog guards the motor
         self.d.send(f"V{rps:.4f}")
         self.status.emit({"rps": rps, "commanded": True})
 
     def do_jog_stop(self):
         if self.d is None:
             return
-        was = self.rps
-        self.d.send("V0")
+        self.d.send("V0")                     # the firmware ramps down
         self.rps = 0.0
+        self.release_pending = True
         self.sync_stream()
-        self.release_at = time.time() + (was / 6.0 + 0.5 if self.d.link.realtime else 0)
         self.status.emit({"rps": 0.0, "commanded": True})
 
     def do_reverse(self, on):
         self.need(adc=False)
-        if self.rps:
-            raise D.DynoError("Stop the motor before changing direction.")
         with self.quiet():
+            self.busy.emit("Waiting for the crank to stop...")
+            self.d.wait_stopped()             # the firmware refuses D until it has stopped
             self.d.cmd("D0" if on else "D1", "OK")
+        self.busy.emit("")
 
     def raw_repeats(self):
-        return 8 if self.d.info["sps"] >= 500 else 3
+        return D.raw_repeats(self.d.rate())
 
     def do_zero(self):
         self.need()
-        self.busy.emit("Zeroing...")
+        n = self.raw_repeats()
+        self.busy.emit(f"Zeroing (about {n * 128 / self.d.rate():.0f} s)...")
         with self.quiet():
-            mean, lo, hi = self.d.raw(self.raw_repeats())
+            mean, lo, hi = self.d.raw(n)
         self.cfg["tare_counts"] = float(mean)
         if not self.sim:
             D.save_config(D.saveable(self.cfg), self.config_path)
@@ -336,7 +386,7 @@ class Worker(QtCore.QThread):
     def do_raw(self, tag):
         self.need()
         n = self.raw_repeats()
-        self.busy.emit(f"Reading the load cell (about {n * 128 / self.d.info['sps']:.0f} s)...")
+        self.busy.emit(f"Reading the load cell (about {n * 128 / self.d.rate():.0f} s)...")
         with self.quiet():
             mean, lo, hi = self.d.raw(n)
         self.result.emit("raw", {"tag": tag, "mean": mean, "noise": hi - lo})
@@ -368,6 +418,7 @@ class Worker(QtCore.QThread):
         self.busy.emit("Board test...")
         self.live = False
         self.sync_stream()
+        self.release_pending = False          # the test ends with X: driver off
         ok = D.board_test(self.d, ask=False)
         self.result.emit("board_test", ok)
         self.busy.emit("")
@@ -383,11 +434,14 @@ class Worker(QtCore.QThread):
         self.need()
         if self.cfg.get("counts_per_newton") in (None, 0):
             raise D.DynoError("Calibrate first.")
+        if self.rps:
+            raise D.DynoError("Stop the motor first.")
         self.busy.emit(f"Running {name}...")
         self.live = False
-        self.rps = 0.0
         self.sync_stream()
+        self.d.wait_stopped()                        # a jog may still be ramping down
         self.d.cmd("D1", "OK")                       # tests always run forward
+        self.release_pending = False
         r = self.cfg["crank_radius_mm"] / 1000.0
         info = self.d.info
         vals = [float(q) for q in speeds.split(",") if q.strip()]
@@ -404,12 +458,15 @@ class Worker(QtCore.QThread):
             res = D.cmd_run(run_args, self.cfg)
         finally:
             self.run_total = 0
+        stopped = self.stop.is_set()                 # STOP after 2+ speeds: the run still saves
         folders = [os.path.join(out, f) for f in os.listdir(out) if f.startswith(name + "_")]
         res["folder"] = max(folders, key=os.path.getmtime) if folders else out
         res["name"] = name
-        self.stop.clear()
         self.result.emit("run", res)
-        self.busy.emit("")
+        if stopped:
+            self.after_stop("STOPPED. Motor off. The speeds that finished were saved.")
+        else:
+            self.busy.emit("")
 
 
 # ----------------------------------------------------------------------------
@@ -599,6 +656,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.dev_lbl.setStyleSheet("background:#faeeda;color:#633806;padding:5px 8px;border-radius:4px")
         self.dev_lbl.hide()
         outer.addWidget(self.dev_lbl)
+        self.note_lbl = QtWidgets.QLabel("")
+        self.note_lbl.setWordWrap(True)
+        self.note_lbl.setStyleSheet("background:#faeeda;color:#633806;padding:5px 8px;border-radius:4px")
+        self.note_lbl.hide()
+        outer.addWidget(self.note_lbl)
 
         # --- body: controls left, plots right ---
         body = QtWidgets.QHBoxLayout()
@@ -748,8 +810,10 @@ class MainWindow(QtWidgets.QMainWindow):
         elif port or self.single_usb:
             if port:
                 i = self.port_box.findData(port)
-                if i >= 0:
-                    self.port_box.setCurrentIndex(i)
+                if i < 0:                                # --port that the list does not show
+                    self.port_box.insertItem(0, port, port)
+                    i = 0
+                self.port_box.setCurrentIndex(i)
             self.toggle_connect()
 
     # --- ports / connection ---
@@ -789,9 +853,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.slider.setValue(int(round(1000 * self.speed.value() / max(maxv, 1e-6))))
         self.speeds_edit.setText(D.DEFAULT_SPEEDS[info["type"]])
         dev = not info.get("adc")
-        self.board_lbl.setText(f"<b>{info['mcu']}</b> · {info['type']} · {info['spr']} steps/rev · "
+        rate = f" at {info['rate']:.0f}/s" if info.get("adc") else ""
+        self.board_lbl.setText(f"<b>{info['mcu']}</b> · {info['type']}{rate} · {info['spr']} steps/rev · "
                                f"index sensor {'yes' if info.get('idx') else 'no'}")
         self.dev_lbl.setVisible(dev)
+        self.note_lbl.setText(info.get("note") or "")
+        self.note_lbl.setVisible(bool(info.get("note")))
         self.status_conn.setText(f"Connected: {info.get('port')}" + ("   (dev mode)" if dev else ""))
         self.connect_btn.setText("Disconnect")
         self.speed_changed(self.speed.value())
@@ -803,6 +870,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.connect_btn.setText("Connect")
         self.board_lbl.setText("Not connected")
         self.dev_lbl.hide()
+        self.note_lbl.hide()
         self.status_conn.setText(text)
         self.status_motor.setText("")
         self.live_btn.setChecked(False)
@@ -929,7 +997,11 @@ class MainWindow(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.warning(self, "Open run", f"No summary.json in that folder ({e}).")
             return
         res["folder"] = folder
-        self.draw_results(res)
+        try:
+            self.draw_results(res)
+        except Exception as e:
+            self.draw_results(None)
+            QtWidgets.QMessageBox.warning(self, "Open run", f"Could not plot that run ({type(e).__name__}: {e}).")
 
     def show_files(self):
         folder = getattr(self, "last_folder", None)
@@ -954,6 +1026,9 @@ class MainWindow(QtWidgets.QMainWindow):
         elif kind == "run":
             self.progress.setValue(self.progress.maximum())
             self.draw_results(data)
+        elif kind == "halted":                       # the firmware's watchdog stopped the motor
+            self.moving = False
+            self.statusBar().showMessage("The dyno stopped the motor by itself (see the log).", 8000)
         elif kind == "stopped":
             self.moving = False
             self.live_btn.blockSignals(True)
@@ -970,7 +1045,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.progress.setFormat(f"%v of %m speeds")
 
     def on_samples(self, counts):
-        sps = self.info["sps"] if self.info else 80
+        sps = self.info["rate"] if self.info else 80
         keep = int(LIVE_SECONDS * sps)
         self.live_buf = np.concatenate([self.live_buf, counts.astype(float)])[-keep:]
         self.live_dirty = True
@@ -986,7 +1061,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if not self.live_dirty or not self.info:
             return
         self.live_dirty = False
-        sps = self.info["sps"]
+        sps = self.info["rate"]
         f, cal = self.to_force(self.live_buf)
         n = len(f)
         if n == 0:
