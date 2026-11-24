@@ -4,8 +4,10 @@ dyno.py - PC side of the RC shock dyno (pairs with shock_dyno_esp32.ino or shock
 
 Needs:  pip install pyserial numpy matplotlib
 
-Easiest: a numbered menu (check, live force + zero, calibrate, jog, run)
+Easiest: a numbered menu (check, live force + zero, calibrate, jog, run, board test)
     py dyno.py                 (finds the port; add --port COM7 to force one)
+    py dyno.py bench           bare ESP32 check: link, firmware, step pulses and counter
+    py dyno.py --sim-ads1220   the whole menu on a pretend dyno, no hardware
 
 Typical session, one command at a time
     python dyno.py info                     check the link and the ADC
@@ -187,6 +189,7 @@ class SimLink:
             "noise_counts": 120.0, "latency_s": 0.0005,
             "slip_above_rps": None,               # set a number to fake skipped steps
             "max_rps": 12.5, "min_rps": 0.1526, "accel": 6.0,
+            "adc_present": True,                  # False = a bare board, nothing wired
         }
         if adc == "hx711":      # today's hardware: slow ADC, no index sensor
             t.update({"adc": "hx711", "sps_nominal": 80, "adc_clock_error": 0.03, "idx": 0,
@@ -248,7 +251,7 @@ class SimLink:
         c = ln[0]
         if c == "?":
             self._say(f"DYNO2 spr={t['spr']} idx={t['idx']} sps={t['sps_nominal']} "
-                      f"maxrps={t['max_rps']:.3f} minrps={t['min_rps']:.4f} adc=1 type={t['adc']}")
+                      f"maxrps={t['max_rps']:.3f} minrps={t['min_rps']:.4f} adc={int(t['adc_present'])} type={t['adc']} mcu=esp32 step=1")
         elif c == "G":
             self._say("REG 0E C4 C0 00")
         elif c == "H":
@@ -284,7 +287,10 @@ class SimLink:
                 self.homed = False
             self._say("OK")
         elif c == "P":
-            self._say("STAT sim")
+            self._advance(max(1, int(0.004 * t["sps_nominal"])))
+            fl = self.flags_sticky | (FL_REVERSE if self.dir < 0 else 0)
+            self._say(f"STAT pos={int(math.floor(self.steps)) % t['spr']} rev=0 idxerr={self.idx_err} "
+                      f"flags={fl:X} rps={self.rps:.3f}")
 
     def _advance(self, n):
         t = self.t
@@ -372,8 +378,18 @@ class Dyno:
                     return s
         raise DynoError(f"No answer to '{text}'. Check the port, baud rate and that the firmware is loaded.")
 
-    def identify(self):
-        s = self.cmd("?", "DYNO2", timeout=4.0)
+    def identify(self, require_adc=True):
+        # The board restarts when the port opens and prints a start-up line ("DYNO2 ready"
+        # or "DYNO2 ERR ..."). If that line arrives after the first "?", ask again.
+        for attempt in range(2):
+            try:
+                s = self.cmd("?", "DYNO2 spr", timeout=4.0)
+                break
+            except DynoError as e:
+                if attempt == 0 and "DYNO2 ERR" in str(e):
+                    time.sleep(0.3 if self.link.realtime else 0)
+                    continue
+                raise
         info = {}
         for part in s.split()[1:]:
             k, v = part.split("=")
@@ -385,9 +401,19 @@ class Dyno:
             raise DynoError("The ESP32 step counter did not start. Reflash the firmware, and check the "
                             "esp32 board package is version 3.x.")
         self.info = info
-        if not info.get("adc"):
-            raise DynoError("The load cell ADC is not answering. Check its power and data wiring.")
+        if require_adc and not info.get("adc"):
+            raise DynoError("The load cell ADC is not answering. Check its power and data wiring. "
+                            "(Only the ESP32 plugged in? Use the menu: it opens in dev mode.)")
         return info
+
+    def status(self):
+        """The firmware's P reply as numbers: pos, rev, idxerr, flags, rps."""
+        s = self.cmd("P", "STAT")
+        out = {}
+        for part in s.split()[1:]:
+            k, v = part.split("=")
+            out[k] = int(v, 16) if k == "flags" else float(v)
+        return out
 
     def raw(self, repeats=4):
         vals, lo, hi = [], [], []
@@ -897,7 +923,7 @@ def open_dyno(args, cfg):
     if d is None:
         link = SimLink(adc=args.sim) if args.sim else SerialLink(args.port or cfg["port"], cfg["baud"])
         d = Dyno(link)
-        d.identify()
+        d.identify(require_adc=not getattr(args, "allow_no_adc", False))
     link = d.link
     cfg = dict(cfg)
     cfg["_adc_type"] = d.info["type"]
@@ -948,12 +974,77 @@ def cmd_info(args, cfg):
     print(f"Crank speed range {i['minrps']:.3f} to {i['maxrps']:.2f} rev/s")
     print(f"With a {cfg['crank_radius_mm']} mm crank that is {2 * math.pi * r * i['minrps']:.3f} "
           f"to {2 * math.pi * r * i['maxrps']:.2f} m/s peak shaft speed")
+    print("Step pulse hardware: " + ("started" if i.get("step", 1) else "FAILED"))
+    if not i.get("adc"):
+        print("Load cell ADC: not answering. Fine if no load cell board is wired yet (dev mode).")
+        return
     print("ADC check:", d.cmd("G", "REG"), "(an ADS1220 should say REG 0E C4 C0 00)")
     mean, lo, hi = d.raw(2)
     print(f"Raw load cell reading {mean:.0f} counts, noise {hi - lo:.0f} counts peak to peak")
     t = d.temperature(cfg)
     if t is not None:
         print(f"Shock temperature {t:.1f} C")
+
+
+def _clock(d):
+    return time.time() if d.link.realtime else d.link.time
+
+
+def _pause(d, seconds):
+    if d.link.realtime:
+        time.sleep(seconds)
+    else:
+        d.link._advance(int(seconds * d.link.t["sps_nominal"]))
+
+
+def board_test(d, ask=True):
+    """Runs the step pulse output slowly and checks the ESP32's counter sees every pulse.
+    Needs nothing wired to the board."""
+    spr = d.info["spr"]
+    rps = 0.25                                   # 400 pulses/s at 1600 per rev: no wrap in 2 s
+    print("Board test: the ESP32 sends step pulses on GPIO25 and counts them back.")
+    print("Nothing needs to be wired. A wired motor would turn about 3/4 of a turn.")
+    if ask and sys.stdin.isatty():
+        if not _ask("Go? [Y/n] ", "y").lower().startswith("y"):
+            return None
+    try:
+        d.cmd("X", "OK")
+        d.cmd("D1", "OK")
+        d.cmd(f"V{rps}", "OK")
+        _pause(d, 0.6)                           # past the speed ramp
+        a, ta = d.status(), _clock(d)
+        _pause(d, 2.0)
+        b, tb = d.status(), _clock(d)
+    finally:
+        d.cmd("V0", "OK")
+        _pause(d, 0.2)
+        d.cmd("X", "OK")
+    counted = int(b["pos"] - a["pos"]) % spr
+    expected = rps * spr * (tb - ta)
+    ok_count = abs(counted - expected) <= max(0.08 * expected, 15)
+    ok_flag = not (int(b["flags"]) & FL_COUNTERR)
+    print(f"  Speed reported by the board: {b['rps']:.3f} rev/s (asked for {rps})")
+    print(f"  Pulses counted back: {counted} in {tb - ta:.2f} s, expected about {expected:.0f}   "
+          + ("OK" if ok_count else "WRONG"))
+    print("  The firmware's own counter check: " + ("OK" if ok_flag else "FAILED"))
+    if ok_count and ok_flag:
+        print("Board test passed. Position tracking will work once the motor is wired.")
+    else:
+        print("Board test FAILED: the counter is not seeing the step pin. Fix: in the sketch set "
+              "PIN_STEP_SENSE to 32, put a jumper wire from GPIO25 to GPIO32, upload, test again.")
+    return ok_count and ok_flag
+
+
+def cmd_bench(args, cfg):
+    args.allow_no_adc = True
+    d, _ = open_dyno(args, cfg)                 # one connection for both parts
+    args.session = d
+    cmd_info(args, cfg)
+    print()
+    ok = board_test(d)
+    d.abort()
+    if ok is False:
+        sys.exit(1)
 
 
 def cmd_monitor(args, cfg):
@@ -1307,6 +1398,7 @@ def menu_run(d, cfg, args):
 
 
 def cmd_menu(args, cfg):
+    args.allow_no_adc = True                  # a bare board opens in dev mode
     d, _ = open_dyno(args, cfg)               # one connection for the whole session
     args.session = d
     items = [("1", "Check the connection"),
@@ -1315,7 +1407,9 @@ def cmd_menu(args, cfg):
              ("4", "Calibrate with known weights"),
              ("5", "Jog the motor: set a speed, stop"),
              ("6", "Run a test sweep and save the results"),
+             ("7", "Board test: step pulses and counter (nothing needs wiring)"),
              ("Q", "Quit (motor off)")]
+    needs_adc = "Needs the load cell board, which is not answering. Wire it (docs/wiring.html), then restart the menu."
     try:
         while True:
             _, cfg_now = open_dyno(args, load_config(args.config))
@@ -1328,11 +1422,15 @@ def cmd_menu(args, cfg):
             print(f"Offset {r:g} mm ({2 * r:g} mm stroke), top speed "
                   f"{2 * math.pi * r / 1000 * i['maxrps']:.2f} m/s. Load cell "
                   + (f"calibrated ({abs(cal):.0f} counts/N)." if cal else "NOT calibrated."))
+            if not i.get("adc"):
+                print("DEV MODE: no load cell board answering. 1, 5 and 7 work; 2, 3, 4 and 6 need the board.")
             for key, text in items:
                 print(f"  {key}  {text}")
             c = _ask("Choose: ").lower()
             try:
-                if c == "1":
+                if c in ("2", "3", "4", "6") and not i.get("adc"):
+                    print(needs_adc)
+                elif c == "1":
                     cmd_info(args, cfg_now)
                 elif c == "2":
                     menu_live(d, cfg_now, args)
@@ -1345,6 +1443,8 @@ def cmd_menu(args, cfg):
                     menu_jog(d, cfg_now)
                 elif c == "6":
                     menu_run(d, cfg_now, args)
+                elif c == "7":
+                    board_test(d)
                 elif c == "q":
                     break
                 else:
@@ -1373,6 +1473,7 @@ def main(argv=None):
                    help="use a simulated dyno like the upgrade (ADS1220 + index sensor)")
     sub = p.add_subparsers(dest="command")
     sub.add_parser("menu", help="numbered menu (the default when no command is given)")
+    sub.add_parser("bench", help="bare board check: link, firmware, step pulses and counter")
     sub.add_parser("info")
     m = sub.add_parser("monitor")
     m.add_argument("--count", type=int, default=0, help="number of readings (0 = until Ctrl+C)")
@@ -1408,7 +1509,7 @@ def main(argv=None):
     args.command = args.command or "menu"
     cfg = load_config(args.config)
     try:
-        return {"menu": cmd_menu, "info": cmd_info, "monitor": cmd_monitor, "calibrate": cmd_calibrate,
+        return {"menu": cmd_menu, "bench": cmd_bench, "info": cmd_info, "monitor": cmd_monitor, "calibrate": cmd_calibrate,
                 "phase": cmd_phase, "run": cmd_run, "analyze": cmd_analyze,
                 "predict": cmd_predict}[args.command](args, cfg)
     except DynoError as e:

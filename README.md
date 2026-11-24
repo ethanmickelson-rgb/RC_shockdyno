@@ -7,6 +7,7 @@ Electronics and code for the 1/10 scale shock dyno: a NEMA 17 turns an eccentric
 | `shock_dyno_esp32/shock_dyno_esp32.ino` | ESP32 firmware (main version). `ADC_TYPE 1` HX711 (today), `ADC_TYPE 2` ADS1220 (upgrade). |
 | `dyno.py` | Laptop script: menu, check, calibrate, run a speed sweep, export tables and plots. Works with either board. |
 | `dyno_menu.bat` | Double-click on Windows to open the menu. |
+| `dyno_demo.bat` | Double-click to try the menu on a pretend dyno (no hardware). |
 | `docs/wiring.html` | ESP32 wiring diagrams for both setups, built from the part datasheets. |
 | `tools/make_wiring_page.py` | Rebuilds `docs/wiring.html` if a pin changes. |
 | `cam/CAMGenerator.m` | MATLAB: sine cam DXF for a roller follower. Not used by the Scotch yoke, which needs a plain offset circle. |
@@ -57,9 +58,19 @@ The menu:
 4. Calibrate with known weights
 5. Jog the motor: type a peak shaft speed in m/s, 0 to stop, R to reverse, X for an emergency stop
 6. Run a test sweep and save the results (asks for a name and the speeds)
+7. Board test: the ESP32 sends step pulses and counts them back (nothing needs wiring)
 
 Q quits and turns the motor driver off. Ctrl+C stops the motor from anywhere. Results go in a `runs` folder next to `dyno.py`.
 While jogging the PC watchdog is not active (it only runs while data streams), so stop the motor before walking away.
+
+**Only the ESP32 plugged in (dev mode)**
+
+With just the board on USB, the menu opens in dev mode: the header says no load cell board is answering. These work: 1 (check the connection and firmware), 5 (jog: sends step pulses, harmless with nothing wired) and 7 (board test). Options 2, 3, 4 and 6 say they need the load cell board.
+
+Run **7, Board test** first. It runs the step output at 0.25 rev/s for 2 s and checks the ESP32 counted every pulse: this is what tracks crank position, and it has never run on real hardware before. Pass = position tracking will work once the motor is wired. Fail = set `PIN_STEP_SENSE` to 32 in the sketch, jumper GPIO25 to GPIO32, upload, test again.
+The same check from Command Prompt: `py dyno.py bench`.
+
+To see every menu screen with fake readings (live force, calibrate, a full test sweep), double-click `dyno_demo.bat`. Nothing it does touches the board.
 
 **If it will not connect**
 
@@ -69,12 +80,13 @@ While jogging the PC watchdog is not active (it only runs while data streams), s
 | `No USB serial port found` | Board unplugged, a charge-only USB cable, or the CP210x driver missing (the board sits under "Other devices" in Device Manager). |
 | `COMx is in use by another program` | Close the Arduino Serial Monitor or Serial Plotter. |
 | `No answer to '?'` | Firmware not uploaded, or the board was mid-reset. Press EN on the board and try again. |
-| `The load cell ADC is not answering` | ADC power or data wiring (drawing 1 or 2), or `ADC_TYPE` does not match the board fitted. |
+| `The load cell ADC is not answering` | ADC power or data wiring (drawing 1 or 2), or `ADC_TYPE` does not match the board fitted. Use the menu instead: it opens in dev mode. |
 
 ## 4. Bring-up order
 
-Stop at the first step that fails. Steps 1 to 3 and 5 are also in the menu; the commands below do the same thing one at a time, from the same Command Prompt window.
+Stop at the first step that fails. Step 0 needs only the ESP32 on USB. Steps 1 to 3 and 5 are also in the menu; the commands below do the same thing one at a time, from the same Command Prompt window.
 
+0. **Bare board.** `py dyno.py bench` (menu 7). Link, firmware, step pulses and counter, nothing wired.
 1. **Link.** `py dyno.py info` (menu 1). It should say `Board: esp32` and `hx711` and give a raw reading. "ADC not answering" means DT, SCK or 3.3 V power wiring.
 2. **Load cell.** `py dyno.py monitor` (menu 2). Press on the cell. The number should move smoothly and come back.
 3. **Calibrate.** `py dyno.py calibrate` (menu 4). Zero with nothing attached, then 2 or 3 known weights checked on the kitchen scale. Redo this after moving from the Nano: the bridge voltage is different on 3.3 V.
