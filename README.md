@@ -1,6 +1,6 @@
 # RC shock dyno
 
-Electronics and code for the 1/10 scale shock dyno: a NEMA 17 turns a 5 mm cam, a load cell at the fixed end reads force, and an ESP32 ties force to crank position.
+Electronics and code for the 1/10 scale shock dyno: a NEMA 17 turns an eccentric disc in a Scotch yoke (6 mm offset, 12 mm stroke), a load cell at the fixed end reads force, and an ESP32 ties force to crank position.
 
 | File | What it is |
 |---|---|
@@ -8,14 +8,17 @@ Electronics and code for the 1/10 scale shock dyno: a NEMA 17 turns a 5 mm cam, 
 | `dyno.py` | Laptop script: check, calibrate, run a speed sweep, export tables and plots. Works with either board. |
 | `docs/wiring.html` | ESP32 wiring diagrams for both setups, built from the part datasheets. |
 | `tools/make_wiring_page.py` | Rebuilds `docs/wiring.html` if a pin changes. |
+| `cam/CAMGenerator.m` | MATLAB: sine cam DXF for a roller follower. Not used by the Scotch yoke, which needs a plain offset circle. |
 | `shock_dyno_v2/shock_dyno_v2.ino`, `docs/wiring_nano.html` | Arduino Nano fallback. Same commands and data format. |
 
 ## 1. Hardware today
 
-- Inland ESP32-WROOM-32D dev board, HX711 green board, one 50 kg 3-wire load cell plus two 1 k resistors, TB6600 driver, NEMA 17 (1.5 to 1.7 A), 24 V supply, 5 mm cam.
+- Inland ESP32-WROOM-32D dev board, HX711 green board, one 50 kg 3-wire load cell plus two 1 k resistors, TB6600 driver, NEMA 17 (1.5 to 1.7 A), 24 V supply, Scotch yoke: eccentric disc with an 8 mm shaft bore 6 mm off centre, running in a flat-faced slot.
 - No index sensor. The script finds full extension by itself at the start of every run.
 - Wire it from drawing 1 in `docs/wiring.html`. TB6600 switches: S1 OFF, S2 ON, S3 OFF (1600 pulses per rev), S4 ON, S5 ON, S6 OFF (1.5 A).
 - The ESP32 is a 3.3 V board. The HX711 is powered from the `3V3` pin, never from `5V`.
+- **ADS1220 instead of the HX711:** wire it from drawing 2, set `ADC_TYPE 2` (keep `USE_INDEX 0` until the hall sensor is fitted). `G` in the Serial Monitor must answer `REG 0E C4 C0 00`.
+- **Cam:** `dyno.py` assumes the shaft moves as a pure sine. In a flat-faced yoke slot that is exact only for a plain circle with the bore off centre; the disc diameter does not matter, the offset sets the stroke. Set `crank_radius_mm` in `dyno_config.json` to the offset (6.0). A profile from `CAMGenerator.m` in the slot would bind or rattle by 2.4 mm and read speeds about 10 % off. The disc must be locked to the shaft (D-flat, set screw or clamp): the code takes disc angle = motor angle. Slot clearance shows up as lost motion at the stroke ends.
 
 Firmware settings for this setup are the defaults: `ADC_TYPE 1`, `MICROSTEPS 8`, `USE_INDEX 0`, `USE_BLUETOOTH 0`. Set `HX711_SPS` to 10 if the board's RATE pin has not been changed to 80.
 
@@ -27,7 +30,21 @@ Firmware settings for this setup are the defaults: `ADC_TYPE 1`, `MICROSTEPS 8`,
 4. Open `shock_dyno_esp32/shock_dyno_esp32.ino`. Board "DOIT ESP32 DEVKIT V1". Upload. If it hangs at "Connecting...", hold the BOOT button until it starts.
 5. Find the port in Device Manager under Ports, for example COM5. The board needs the CP210x or CH340 USB driver.
 
-## 3. Bring-up order
+## 3. The menu
+
+`py dyno.py --port COM5` with no command opens a numbered menu on one connection (over a Bluetooth COM port too):
+
+1. Check the connection (board, ADC, speed range, raw reading)
+2. Live force readout. Press Z to zero it, Q to go back.
+3. Zero the load cell now (do it with nothing attached)
+4. Calibrate with known weights
+5. Jog the motor: type a peak shaft speed in m/s, 0 to stop, R to reverse, X for an emergency stop
+6. Run a test sweep and save the results (asks for a name and the speeds)
+
+Q quits and turns the motor driver off. Ctrl+C stops the motor from anywhere. Close the Arduino Serial Monitor first: only one program can hold the port.
+While jogging the PC watchdog is not active (it only runs while data streams), so stop the motor before walking away.
+
+## 4. Bring-up order
 
 Stop at the first step that fails.
 
@@ -45,13 +62,13 @@ If step 4 fails:
 - **Motor does not move, or stalls early.** The TB6600 inputs are being driven at 3.3 V, near their minimum current. Add a 74HCT125 buffer (powered from 5 V) between the ESP32 and `PUL+`, `DIR+`.
 - **`flags` reads 40 or more, or the script reports a step counter error.** The ESP32 is not seeing its own step pulses. In the firmware set `PIN_STEP_SENSE` to 32 and add a jumper wire from GPIO25 to GPIO32.
 
-## 4. What a run saves
+## 5. What a run saves
 
 Each run makes a folder in `runs/`.
 
 | File | Use |
 |---|---|
-| `matlab_table.txt` | `DAMP_V`, `DAMP_COMP`, `DAMP_REB` lines in in/s and lb, ready to paste into `matlab/quarter_car/quarter_car_tabulated.m`. |
+| `matlab_table.txt` | `DAMP_V`, `DAMP_COMP`, `DAMP_REB` lines in in/s and lb, ready to paste into `matlab/quarter_car/quarter_car_tabulated.m` (in the Personal-Work repo). |
 | `summary.json` | Compression and rebound damping in N·s/m and lb·s/in (MICKSUS takes lb·s/in), static force, seal friction, zero drift, temperatures. |
 | `fv_table.csv` | Force vs speed, SI and inch units. Negative speed is rebound. |
 | `loops.csv` | The averaged cycle at every speed. |
@@ -64,34 +81,34 @@ How the numbers are made:
 - Damping is the slope of a line through those points. `--fit-max 0.1` fits only the low speed part.
 - `py dyno.py predict --piston 4,1.4,400` prints a rough expected curve from hole count, hole size in mm and oil viscosity in cSt. `--expect 4,1.4,400` on `run` draws it on the plot. It is an estimate for a sanity check.
 
-## 5. How the ESP32 version works
+## 6. How the ESP32 version works
 
 - Step pulses come from the LEDC hardware timer. A second hardware block (the pulse counter) counts those pulses, so position does not depend on code timing.
 - When the ADC signals a new sample, an interrupt stamps it with the step count and the time. A separate task then reads the bits.
 - The data format and commands match the Nano version, so `dyno.py` does not care which board is connected.
 - Checked so far: all three builds (HX711, ADS1220 with index sensor, Bluetooth) compile and link against esp32 package 3.3. Nothing has run on hardware.
 
-## 6. Bluetooth (optional, untested)
+## 7. Bluetooth (optional, untested)
 
 1. In the firmware set `USE_BLUETOOTH 1` and upload. The build is about 1.1 MB and fits the default 1.3 MB app partition.
 2. In Windows Bluetooth settings pair with "ShockDyno". Windows adds two COM ports. Use the outgoing one with `--port`.
-3. Everything else is the same. Get the dyno working over USB first.
+3. Everything else is the same, including the menu. Get the dyno working over USB first. iPhones cannot use this kind of Bluetooth (Bluetooth Classic serial); phone control from an iPhone would need a WiFi page served by the ESP32.
 
-## 7. Limits of today's setup
+## 8. Limits of today's setup
 
 - The HX711 gives 80 samples per second at best, and its filter delays the signal. The script therefore defaults to 0.20 m/s top speed. In simulation at those speeds, rebound damping read about 8 percent low.
 - The 50 kg cell works at a few percent of its range and is not rated for pulling. Use this setup to prove the chain works. Do not publish numbers from it.
 - On 3.3 V the HX711 runs its bridge supply outside the datasheet's regulator margin. Expect a little more noise than on 5 V.
 - Without an index sensor nothing detects a skipped step during a run. `--check-slip` catches it afterwards.
-- The firmware caps steps at 20,000 per second for the TB6600. With the 5 mm cam and 1600 pulses per rev that is 0.39 m/s.
+- The firmware caps steps at 20,000 per second for the TB6600. With the 6 mm offset and 1600 pulses per rev that is 0.47 m/s.
 - The simulator shares the script's crank geometry, so it proves the code, not the mechanics.
 
-## 8. Upgrade path
+## 9. Upgrade path
 
 1. 10 kg tension and compression load cell, ADS1220 board, wired as drawing 2. Set `ADC_TYPE 2`.
 2. Hall sensor and magnet on the crank. Set `USE_INDEX 1`. Run `py dyno.py phase` once.
-3. Default speeds then go to 0.50 m/s. Reaching it with a 5 mm cam needs 4 microsteps (S1 ON, S2 OFF, S3 OFF and `MICROSTEPS 4`) and a motor that holds torque near 950 rpm.
+3. Default speeds then go to 0.50 m/s. Reaching it with the 6 mm offset takes 13.3 rev/s (800 rpm): that needs 4 microsteps (S1 ON, S2 OFF, S3 OFF and `MICROSTEPS 4`) and a motor that holds torque near 800 rpm.
 
-## 9. Serial commands
+## 10. Serial commands
 
 `?` identify, `G` ADC check, `H` home, `V2.5` speed in rev/s, `V0` stop, `D1`/`D0` forward/reverse, `E0` driver off, `R` raw reading, `C` thermistor, `P` status, `X` emergency stop.

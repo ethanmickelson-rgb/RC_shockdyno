@@ -4,7 +4,10 @@ dyno.py - PC side of the RC shock dyno (pairs with shock_dyno_esp32.ino or shock
 
 Needs:  pip install pyserial numpy matplotlib
 
-Typical session
+Easiest: a numbered menu (check, live force + zero, calibrate, jog, run)
+    python dyno.py --port COM5
+
+Typical session, one command at a time
     python dyno.py info                     check the link and the ADC
     python dyno.py monitor                  live force readout (press on the cell)
     python dyno.py calibrate                tare + known weights -> counts per newton
@@ -44,7 +47,7 @@ ADC_FULL_SCALE = 2 ** 23
 DEFAULT_CONFIG = {
     "port": None,                   # e.g. "COM5" or "/dev/ttyUSB0"; None = auto-pick
     "baud": 500000,
-    "crank_radius_mm": 5.0,         # cam offset = half the total stroke. MEASURE THIS.
+    "crank_radius_mm": 6.0,         # half the total stroke: the yoke disc's offset. MEASURE THIS.
     "counts_per_newton": None,      # set by `calibrate` (signed)
     "tare_counts": 0.0,             # set by `calibrate`
     "index_offset_deg": 0.0,        # set by `phase`: crank angle of full extension
@@ -144,7 +147,7 @@ class SimLink:
         t = {
             "spr": 1600, "sps_nominal": 1000, "adc_clock_error": 0.012,
             "adc": "ads1220", "idx": 1, "filter_s": 0.001,
-            "radius_m": 0.005, "index_offset_deg": 37.0,
+            "radius_m": 0.006, "index_offset_deg": 37.0,
             "c_comp": 32.0, "c_reb": 46.0,        # N*s/m
             "f_static": 1.2, "k_gas": 40.0,       # N, N/m
             "friction": 0.35,                     # N
@@ -526,6 +529,15 @@ class Dyno:
         except Exception:
             pass
 
+    def drain(self, seconds=0.3):
+        """Throw away anything still arriving (leftover packets after a stop)."""
+        t0 = time.time()
+        while True:
+            data = self.link.read()
+            if not self.link.realtime or (not data and time.time() - t0 > seconds):
+                break
+        self.buf.clear()
+
 
 # ----------------------------------------------------------------------------
 # Math
@@ -846,10 +858,15 @@ def print_summary(res):
 # ----------------------------------------------------------------------------
 
 def open_dyno(args, cfg):
-    """Returns (dyno, cfg). cfg gains the ADC type and rate the firmware reports."""
-    link = SimLink(adc=args.sim) if args.sim else SerialLink(args.port or cfg["port"], cfg["baud"])
-    d = Dyno(link)
-    d.identify()
+    """Returns (dyno, cfg). cfg gains the ADC type and rate the firmware reports.
+    Inside the menu the connection is already open (args.session), so it is reused:
+    opening the port again would restart the board."""
+    d = getattr(args, "session", None)
+    if d is None:
+        link = SimLink(adc=args.sim) if args.sim else SerialLink(args.port or cfg["port"], cfg["baud"])
+        d = Dyno(link)
+        d.identify()
+    link = d.link
     cfg = dict(cfg)
     cfg["_adc_type"] = d.info["type"]
     cfg["_adc_sps"] = d.info["sps"]
@@ -1109,6 +1126,211 @@ def cmd_analyze(args, cfg):
     print_summary(res)
 
 
+# ----------------------------------------------------------------------------
+# Menu: one connection, numbered choices (python dyno.py --port COM5)
+# ----------------------------------------------------------------------------
+
+def _ask(prompt, default=""):
+    s = input(prompt).strip()                 # EOFError ends the menu
+    return s or default
+
+
+def _key():
+    """A key pressed during the live readout, or None.
+    Windows: any key, no Enter needed. Elsewhere: type the letter, then Enter."""
+    if os.name == "nt":
+        import msvcrt
+        return msvcrt.getwch().lower() if msvcrt.kbhit() else None
+    if not sys.stdin.isatty():
+        return None
+    import select
+    ready, _, _ = select.select([sys.stdin], [], [], 0)
+    return (sys.stdin.readline().strip().lower() or "\r")[:1] if ready else None
+
+
+def menu_zero(d, cfg, args, counts=None):
+    """Make the present reading the new zero and save it."""
+    if counts is None:
+        counts, lo, hi = d.raw(8)
+    cfg["tare_counts"] = float(counts)
+    print(f"Zeroed at {counts:.0f} counts.")
+    if not args.sim:
+        save_config(saveable(cfg), args.config)
+
+
+def menu_live(d, cfg, args):
+    cpn = cfg.get("counts_per_newton")
+    if os.name == "nt":
+        print("Live reading. Press Z to zero it, Q to go back to the menu.")
+    else:
+        print("Live reading. Type z + Enter to zero it, q + Enter or Ctrl+C to go back.")
+    limit = None if sys.stdin.isatty() else 10           # piped input: a short demo run
+    n = 0
+    try:
+        while limit is None or n < limit:
+            mean, lo, hi = d.raw(1)
+            n += 1
+            if cpn:
+                f = (mean - cfg["tare_counts"]) / cpn
+                print(f"\r{f:8.3f} N   {1000 * f / G:8.1f} g   noise {abs((hi - lo) / cpn):.3f} N p-p   ", end="")
+            else:
+                print(f"\r{mean:10.0f} counts   noise {hi - lo:.0f} p-p   (not calibrated)   ", end="")
+            sys.stdout.flush()
+            k = _key()
+            if k == "z":
+                print()
+                menu_zero(d, cfg, args)
+            elif k in ("q", "\x1b", "\r"):
+                break
+    except KeyboardInterrupt:
+        pass
+    print()
+
+
+def menu_jog(d, cfg):
+    r = cfg["crank_radius_mm"] / 1000.0
+    per_rev = 2 * math.pi * r
+    vmax = per_rev * d.info["maxrps"]
+    print(f"Jog. Type a peak shaft speed in m/s (up to {vmax:.2f}), or:")
+    print("  0 = ramp to a stop    R = reverse (when stopped)    X = emergency stop, driver off")
+    print("  Enter = stop and go back to the menu")
+    print(f"With the {cfg['crank_radius_mm']:g} mm offset, 1 rev/s = {per_rev:.3f} m/s.")
+    reverse = False
+    rps = 0.0
+    try:
+        while True:
+            state = ("reverse" if reverse else "forward") + (f", {rps:.2f} rev/s" if rps else ", stopped")
+            s = _ask(f"jog [{state}] > ").lower()
+            try:
+                if s in ("", "q"):
+                    break
+                if s == "x":
+                    d.cmd("X", "OK")
+                    rps = 0.0
+                    print("Stopped. Driver off.")
+                    continue
+                if s == "r":
+                    if rps:
+                        print("Stop first: type 0.")
+                        continue
+                    reverse = not reverse
+                    d.cmd("D0" if reverse else "D1", "OK")
+                    continue
+                try:
+                    v = float(s)
+                except ValueError:
+                    print("Type a speed in m/s, 0, R, X, or press Enter.")
+                    continue
+                if v <= 0:
+                    d.cmd("V0", "OK")
+                    print("Ramping down.")
+                    rps = 0.0
+                    continue
+                want = v / per_rev
+                if want > d.info["maxrps"]:
+                    print(f"Limited to {vmax:.2f} m/s, the firmware's top step rate.")
+                    want = d.info["maxrps"]
+                want = max(want, d.info["minrps"])
+                d.cmd(f"V{want:.4f}", "OK")
+                rps = want
+                print(f"  {rps:.2f} rev/s ({rps * 60:.0f} rpm) = {rps * per_rev:.3f} m/s peak shaft speed")
+            except DynoError as e:
+                print(f"  {e}")
+    except KeyboardInterrupt:
+        d.abort()
+        print("\nStopped. Driver off.")
+        return
+    except EOFError:
+        d.abort()
+        raise
+    if rps:                                    # ramp down, then let the motor go
+        d.cmd("V0", "OK")
+        time.sleep(rps / 6.0 + 0.3 if d.link.realtime else 0)
+    d.cmd("E0", "OK")
+    d.cmd("D1", "OK")                          # tests expect forward
+
+
+def menu_run(d, cfg, args):
+    if cfg.get("counts_per_newton") in (None, 0):
+        print("Calibrate first (option 4).")
+        return
+    name = _ask("Test name, e.g. b71_front_35wt: ")
+    name = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in name)
+    if not name:
+        print("No name given. Back to the menu.")
+        return
+    default = DEFAULT_SPEEDS[d.info["type"]]
+    speeds = _ask(f"Peak shaft speeds in m/s, comma separated [{default}]: ", default)
+    note = _ask("Note for this run (Enter for none): ")
+    slip = False
+    if not d.info.get("idx"):
+        slip = _ask("Repeat the full extension check afterwards to catch skipped steps? [Y/n] ",
+                    "y").lower().startswith("y")
+    run_args = argparse.Namespace(**vars(args))
+    run_args.__dict__.update({"name": name, "speeds": speeds, "note": note, "check_slip": slip,
+                              "expect": None, "phase_rps": 1.0, "phase_cycles": 10,
+                              "fit_max": None, "temp": None, "out": "runs"})
+    print("Ctrl+C stops the motor at any time.")
+    cmd_run(run_args, cfg)
+
+
+def cmd_menu(args, cfg):
+    d, _ = open_dyno(args, cfg)               # one connection for the whole session
+    args.session = d
+    items = [("1", "Check the connection"),
+             ("2", "Live force readout (zero it from here too)"),
+             ("3", "Zero the load cell now"),
+             ("4", "Calibrate with known weights"),
+             ("5", "Jog the motor: set a speed, stop"),
+             ("6", "Run a test sweep and save the results"),
+             ("Q", "Quit (motor off)")]
+    try:
+        while True:
+            _, cfg_now = open_dyno(args, load_config(args.config))
+            i = d.info
+            r = cfg_now["crank_radius_mm"]
+            cal = cfg_now.get("counts_per_newton")
+            print()
+            print(f"Shock dyno: {i['mcu']}, {i['type']}, {i['spr']} steps/rev, "
+                  f"index sensor {'yes' if i.get('idx') else 'no'}")
+            print(f"Offset {r:g} mm ({2 * r:g} mm stroke), top speed "
+                  f"{2 * math.pi * r / 1000 * i['maxrps']:.2f} m/s. Load cell "
+                  + (f"calibrated ({abs(cal):.0f} counts/N)." if cal else "NOT calibrated."))
+            for key, text in items:
+                print(f"  {key}  {text}")
+            c = _ask("Choose: ").lower()
+            try:
+                if c == "1":
+                    cmd_info(args, cfg_now)
+                elif c == "2":
+                    menu_live(d, cfg_now, args)
+                elif c == "3":
+                    print("Zero it with nothing attached, so a run can still report the shock's gas force.")
+                    menu_zero(d, cfg_now, args)
+                elif c == "4":
+                    cmd_calibrate(args, cfg_now)
+                elif c == "5":
+                    menu_jog(d, cfg_now)
+                elif c == "6":
+                    menu_run(d, cfg_now, args)
+                elif c == "q":
+                    break
+                else:
+                    print("Type a number from the list, or Q.")
+            except DynoError as e:
+                print(f"ERROR: {e}")
+            except KeyboardInterrupt:
+                d.abort()
+                print("\nStopped. Driver off.")
+            d.drain()
+    except (KeyboardInterrupt, EOFError):
+        print()
+    finally:
+        d.abort()
+        d.link.close()
+        print("Motor off. Bye.")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description="RC shock dyno host program")
     p.add_argument("--port", help="serial port, e.g. COM5")
@@ -1117,7 +1339,8 @@ def main(argv=None):
                    help="use a simulated dyno like today's hardware (HX711, no index sensor)")
     p.add_argument("--sim-ads1220", dest="sim", action="store_const", const="ads1220",
                    help="use a simulated dyno like the upgrade (ADS1220 + index sensor)")
-    sub = p.add_subparsers(dest="command", required=True)
+    sub = p.add_subparsers(dest="command")
+    sub.add_parser("menu", help="numbered menu (the default when no command is given)")
     sub.add_parser("info")
     m = sub.add_parser("monitor")
     m.add_argument("--count", type=int, default=0, help="number of readings (0 = until Ctrl+C)")
@@ -1150,9 +1373,10 @@ def main(argv=None):
     a.add_argument("--use-current-config", action="store_true",
                    help="use dyno_config.json instead of the settings saved with the run")
     args = p.parse_args(argv)
+    args.command = args.command or "menu"
     cfg = load_config(args.config)
     try:
-        return {"info": cmd_info, "monitor": cmd_monitor, "calibrate": cmd_calibrate,
+        return {"menu": cmd_menu, "info": cmd_info, "monitor": cmd_monitor, "calibrate": cmd_calibrate,
                 "phase": cmd_phase, "run": cmd_run, "analyze": cmd_analyze,
                 "predict": cmd_predict}[args.command](args, cfg)
     except DynoError as e:
