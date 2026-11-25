@@ -203,6 +203,8 @@ class Worker(QtCore.QThread):
             raise D.DynoError("Not connected.")
         if adc and not self.d.info.get("adc"):
             raise D.DynoError("Needs the load cell board, which is not answering.")
+        if adc and self.d.info.get("no_samples"):
+            raise D.DynoError("No samples from the load cell ADC. " + D.adc_hint(self.d))
 
     # --- stream on while live view is wanted or the motor turns (keeps the PC watchdog armed) ---
     def start_stream(self):
@@ -297,9 +299,11 @@ class Worker(QtCore.QThread):
         note = None
         if d.info.get("adc"):
             self.busy.emit("Connecting: timing the load cell ADC...")
-            d.measure_sps()
+            if d.measure_sps() is None:
+                self.log.emit(f"Load cell ADC: {d.info['type']}, but no samples arrived in 2 s.")
+            else:
+                self.log.emit(f"Load cell ADC: {d.info['type']}, measured {d.rate():.1f} samples/s.")
             cfg["_adc_sps"] = d.rate()
-            self.log.emit(f"Load cell ADC: {d.info['type']}, measured {d.rate():.1f} samples/s.")
             note = D.rate_note(d)
             if note:
                 self.log.emit("NOTE: " + note)
@@ -841,6 +845,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.w.ask("disconnect")
             return
         data = self.port_box.currentData()
+        if data is None:                                 # the board may have appeared since the list was made
+            self.fill_ports()
+            data = self.port_box.currentData()
         if data and data.startswith("sim:"):
             self.w.ask("connect", sim=data[4:])
         else:
@@ -853,7 +860,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.slider.setValue(int(round(1000 * self.speed.value() / max(maxv, 1e-6))))
         self.speeds_edit.setText(D.DEFAULT_SPEEDS[info["type"]])
         dev = not info.get("adc")
-        rate = f" at {info['rate']:.0f}/s" if info.get("adc") else ""
+        rate = ""
+        if info.get("adc"):
+            rate = " · NO SAMPLES" if info.get("no_samples") else f" at {info['rate']:.0f}/s"
         self.board_lbl.setText(f"<b>{info['mcu']}</b> · {info['type']}{rate} · {info['spr']} steps/rev · "
                                f"index sensor {'yes' if info.get('idx') else 'no'}")
         self.dev_lbl.setVisible(dev)
@@ -891,10 +900,12 @@ class MainWindow(QtWidgets.QMainWindow):
     # --- enable / disable ---
     def update_enabled(self):
         on = self.info is not None
-        adc = on and bool(self.info.get("adc"))
+        adc = on and bool(self.info.get("adc")) and not self.info.get("no_samples")
         free = on and not self.is_busy
         cal = bool(self.cfg and self.cfg.get("counts_per_newton"))
         need = "Needs the load cell board, which is not answering."
+        if on and self.info.get("no_samples"):
+            need = self.info.get("note") or need
         self.port_box.setEnabled(not on and not self.is_busy)
         self.refresh_btn.setEnabled(not on and not self.is_busy)
         self.connect_btn.setEnabled(not self.is_busy)

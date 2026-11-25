@@ -99,8 +99,20 @@ def raw_repeats(sps):
     return max(1, min(8, round(4 * sps / 128)))
 
 
+def adc_hint(d):
+    """What to check when the load cell ADC sends nothing."""
+    t = d.info.get("type", "hx711")
+    other, n_other, pin = ("ADS1220", 2, "DT") if t == "hx711" else ("HX711", 1, "DRDY")
+    n = 1 if t == "hx711" else 2
+    return (f"The board runs the {t.upper()} build of the firmware (ADC_TYPE {n}). If the {other} is the "
+            f"ADC wired up, set ADC_TYPE {n_other} in shock_dyno_esp32.ino and upload again. Otherwise "
+            f"check the {pin} wire to GPIO21 and the ADC's power.")
+
+
 def rate_note(d):
-    """A warning when the measured ADC rate is far from what the sketch says, else None."""
+    """A warning when the ADC sends nothing, or its measured rate is far from the sketch's, else None."""
+    if d.info.get("no_samples"):
+        return "No samples from the load cell ADC. " + adc_hint(d)
     real, nominal = d.rate(), d.info["sps"]
     if abs(real / nominal - 1) <= 0.25:
         return None
@@ -470,8 +482,11 @@ class Dyno:
                     n += len(pk)
         finally:
             self.stream_off()
-        if n < 10:
-            return nominal
+        if n < 10:                                        # nothing measured: say so, do not guess
+            self.info["no_samples"] = True
+            self.info.pop("sps_real", None)
+            return None
+        self.info.pop("no_samples", None)
         pk = np.concatenate(rows)[2:]                     # the first packets can be stale
         ticks = float(np.sum(np.diff(pk[:, 1]) % 65536))  # 4 us per tick
         samples = float(np.sum(np.diff(pk[:, 0]) % 256))  # counts any dropped packets too
@@ -499,7 +514,12 @@ class Dyno:
         timeout = 3.0 + 1.3 * 128 / slowest
         vals, lo, hi = [], [], []
         for _ in range(repeats):
-            p = self.cmd("R", "RAW", timeout=timeout).split()
+            try:
+                p = self.cmd("R", "RAW", timeout=timeout).split()
+            except DynoError as e:
+                if "No answer" not in str(e):
+                    raise
+                raise DynoError("No reading from the load cell ADC. " + adc_hint(self))
             vals.append(float(p[1]))
             lo.append(float(p[2]))
             hi.append(float(p[3]))
@@ -1060,7 +1080,10 @@ def cmd_info(args, cfg):
         print("Load cell ADC: not answering. Fine if no load cell board is wired yet (dev mode).")
         return
     print("ADC check:", d.cmd("G", "REG") + ("   (should be REG 0E C4 C0 00)" if i["type"] == "ads1220" else ""))
-    d.measure_sps()
+    if d.measure_sps() is None:
+        print("ADC rate: no samples arrived in 2 s.")
+        print("NOTE: " + adc_hint(d))
+        return
     print(f"ADC rate measured: {d.rate():.1f} samples/s (the sketch says {i['sps']:.0f})")
     note = rate_note(d)
     if note:
@@ -1237,6 +1260,8 @@ def cmd_run(args, cfg):
     spr = d.info["spr"]
     if "sps_real" not in d.info:
         d.measure_sps()                    # the real ADC rate sets the speed nudges and the delay
+    if d.info.get("no_samples"):
+        raise DynoError("No samples from the load cell ADC. " + adc_hint(d))
     sps = d.rate()
     cfg["_adc_sps"] = sps
     note = rate_note(d)
