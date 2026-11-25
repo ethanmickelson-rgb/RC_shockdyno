@@ -52,7 +52,7 @@
 #include "soc/io_mux_reg.h"
 
 // ----------------------------- user settings -----------------------------
-#define ADC_TYPE        1       // 1 = HX711 (current setup), 2 = ADS1220 (upgrade)
+#define ADC_TYPE        2       // 1 = HX711 (current setup), 2 = ADS1220 (upgrade)
 #define HX711_SPS       80      // 80 with the RATE pin mod, 10 on a stock board
 #define MICROSTEPS      8       // must match the driver DIP switches (8 = 1600 pulse/rev)
 #define FULL_STEPS_REV  200     // 1.8 degree motor
