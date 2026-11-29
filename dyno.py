@@ -766,6 +766,53 @@ def peak_pick(sig, window_deg=6.0):
     return out
 
 
+SLIP_DRIFT_DEG = 10.0     # force pattern sliding this far against the step count = skipped steps
+
+
+def phase_drift_deg(sig):
+    """How far the force pattern slides against the counted crank angle from the first
+    cycle of a stage to the last. A crank that keeps step with the motor gives about 0.
+    Skipped steps make the real crank fall behind the count, so the pattern drifts.
+    None when the force swing is too small to judge."""
+    cyc = np.floor(sig["theta"] / (2 * np.pi))
+    phi = np.mod(sig["theta"], 2 * np.pi)
+    ids, counts = np.unique(cyc, return_counts=True)
+    full = ids[counts >= 0.8 * np.median(counts)]
+    ph, amp = [], []
+    for c in full:
+        m = cyc == c
+        a = np.sum(sig["F"][m] * np.cos(phi[m]))
+        b = np.sum(sig["F"][m] * np.sin(phi[m]))
+        ph.append(math.atan2(a, b))
+        amp.append(2 * math.hypot(a, b) / np.sum(m))
+    if len(ph) < 3 or np.median(amp) < 0.3:
+        return None
+    ph = np.unwrap(ph)
+    return float(np.degrees(np.max(np.abs(ph - ph[0]))))
+
+
+def lost_motion(sig, pp, r):
+    """Crank angle after each end of the stroke before the damping force picks up
+    (reaches 30 percent of its mid-stroke value), and the travel that angle is worth.
+    A tight rig with a linear damper picks up at about 17 deg (0.3 mm with a 6 mm crank).
+    Slot clearance or slop adds a flat stretch: the shaft stands still until the
+    crank takes up the gap, then jumps to speed."""
+    centers, f_mean, _ = binned_loop(sig["theta"], sig["F"], nbins=144)
+    d = f_mean - pp["static"]
+    deg = np.degrees(centers)
+    fc = pp["comp"]["F"] - pp["static"]
+    fr = pp["reb"]["F"] - pp["static"]
+    if fc <= 0 or fr >= 0:
+        return None
+    with np.errstate(invalid="ignore"):
+        a = deg[(deg < 180) & (d > 0.3 * fc)]
+        b = deg[(deg > 180) & (d < 0.3 * fr)] - 180
+    if not len(a) or not len(b):
+        return None
+    ang = 0.5 * (float(a[0]) + float(b[0]))
+    return ang, 1000 * r * (1 - math.cos(math.radians(ang)))
+
+
 def linear_fit(v, f):
     v, f = np.asarray(v, float), np.asarray(f, float)
     if len(v) >= 2:
@@ -778,11 +825,15 @@ def analyze(stages, spr, cfg, fit_max=None):
     """stages: list of (target_rps, rows). Returns the results dictionary."""
     res = {"stages": [], "warnings": []}
     r = cfg["crank_radius_mm"] / 1000.0
+    sigs = []
     for rps, rows in stages:
         sig = stage_signals(rows, spr, cfg)
         pp = peak_pick(sig)
+        sigs.append((sig, pp))
+        drift = phase_drift_deg(sig)
         centers, f_mean, cnt = binned_loop(sig["theta"], sig["F"])
         res["stages"].append({
+            "phase_drift_deg": drift, "slipped": drift is not None and drift > SLIP_DRIFT_DEG,
             "target_rps": rps, "rps": sig["omega"] / (2 * np.pi),
             "v_peak": abs(r * sig["omega"]), "comp": pp["comp"], "reb": pp["reb"],
             "static_N": pp["static"], "angle_resid_deg": sig["resid_deg"],
@@ -792,7 +843,28 @@ def analyze(stages, spr, cfg, fit_max=None):
             "loop_F": [None if not np.isfinite(q) else float(q) for q in f_mean],
             "work_J_per_cycle": float(np.nansum(f_mean * r * np.sin(centers)) * 2 * np.pi / len(centers)),
         })
-    st = res["stages"]
+    good = [s for s in res["stages"] if not s["slipped"]]
+    for s in res["stages"]:
+        if s["slipped"]:
+            res["warnings"].append(
+                f"The motor skipped steps at {s['v_peak']:.2f} m/s: the force pattern slid "
+                f"{s['phase_drift_deg']:.0f} degrees against the step count, so force at each crank angle "
+                "is meaningless there. Left out of the fit and the tables.")
+    if len(good) < 2:
+        good = res["stages"]
+        res["warnings"].append("Fewer than two clean speeds: every speed is used, results are not reliable.")
+    st = good
+    lm = None
+    for (sig, pp), s in zip(sigs, res["stages"]):
+        if any(s is g for g in good):
+            lm = lost_motion(sig, pp, r)
+            break                                         # the slowest clean speed shows slop best
+    res["lost_motion_deg"], res["lost_motion_mm"] = lm if lm else (None, None)
+    if lm and lm[1] > 0.8:
+        res["warnings"].append(
+            f"About {lm[1]:.1f} mm of lost motion at each end of the stroke (force picks up {lm[0]:.0f} deg "
+            "after each reversal; a tight rig: about 0.3 mm). Slot clearance or slop: the shaft stands still, "
+            "then jumps to speed. Mid-stroke numbers are fine; the speed right after each end is not a sine.")
     static = np.array([s["static_N"] for s in st])
     vc = np.array([s["comp"]["v"] for s in st])
     fc = np.array([s["comp"]["F"] for s in st]) - static      # damping force, compression
@@ -953,7 +1025,8 @@ def plot(res, path, name):
     v = np.array(res["v_table"])
     fd = np.array(res["F_damp_table"])
     comp, reb = v > 0, v < 0
-    top = res["stages"][-1]
+    clean = [s for s in res["stages"] if not s.get("slipped")] or res["stages"]
+    top = clean[-1]
     lf = np.array([np.nan if q is None else q for q in top["loop_F"]]) - top["static_N"]
     a1.plot(np.append(top["loop_v"], top["loop_v"][0]), np.append(lf, lf[0]),
             color="#b9b8b2", linewidth=1.2, zorder=1)
@@ -979,15 +1052,15 @@ def plot(res, path, name):
     a1.text(0.99, 0.02, "Grey loop: full cycle at top speed", transform=a1.transAxes,
             ha="right", va="bottom", fontsize=8, color=INK2)
 
-    n = len(res["stages"])
-    for i, s in enumerate(res["stages"]):
+    n = len(clean)
+    for i, s in enumerate(clean):
         col = SPEED_RAMP[min(len(SPEED_RAMP) - 1, int(round(i * (len(SPEED_RAMP) - 1) / max(1, n - 1))))]
         x = np.array(s["loop_x_mm"])
         f = np.array([np.nan if q is None else q for q in s["loop_F"]])
         a2.plot(np.append(x, x[0]), np.append(f, f[0]), color=col, linewidth=2)
     a2.set_xlabel("Shaft travel from full extension, mm")
     a2.set_ylabel("Force on load cell, N")
-    a2.set_title(f"Force vs travel, {res['stages'][0]['v_peak']:.2f} to {res['stages'][-1]['v_peak']:.2f} m/s "
+    a2.set_title(f"Force vs travel, {clean[0]['v_peak']:.2f} to {clean[-1]['v_peak']:.2f} m/s "
                  "(darker = faster)", loc="left", fontsize=11)
     fig.suptitle(name, x=0.01, ha="left", fontsize=13, fontweight="bold")
     fig.tight_layout(rect=(0, 0, 1, 0.95))
@@ -1000,7 +1073,7 @@ def print_summary(res):
     print(f"  {'peak speed':>10}  {'compression':>12}  {'rebound':>10}   (damping force, N)")
     for s in res["stages"]:
         print(f"  {s['v_peak']:>8.3f} m/s  {s['comp']['F'] - s['static_N']:>10.2f} N  "
-              f"{s['reb']['F'] - s['static_N']:>8.2f} N")
+              f"{s['reb']['F'] - s['static_N']:>8.2f} N" + ("   motor skipped steps: not used" if s.get("slipped") else ""))
     print()
     print(f"  Compression damping  {res['c_comp_Nsm']:7.2f} N·s/m   {res['c_comp_lbsin']:.4f} lb·s/in")
     print(f"  Rebound damping      {res['c_reb_Nsm']:7.2f} N·s/m   {res['c_reb_lbsin']:.4f} lb·s/in")
@@ -1008,6 +1081,9 @@ def print_summary(res):
     print(f"  Seal friction (estimate)    {res['friction_N']:.2f} N")
     print(f"  Load cell zero moved        {res['static_drift_N']:.2f} N during the run")
     print(f"  ADC delay used              {res['adc_latency_ms']:.1f} ms")
+    if res.get("lost_motion_mm") is not None:
+        print(f"  Lost motion at stroke ends  {res['lost_motion_mm']:.2f} mm "
+              f"(force picks up {res['lost_motion_deg']:.0f} deg after each end)")
     for w in res["warnings"]:
         print(f"  WARNING: {w}")
 
@@ -1312,6 +1388,11 @@ def cmd_run(args, cfg):
             if dropped:
                 print("    note: some samples were lost on the way to the PC")
             stages.append((rps, rows))
+            drift = phase_drift_deg(stage_signals(rows, spr, cfg))
+            if drift is not None and drift > SLIP_DRIFT_DEG:
+                print(f"    the motor skipped steps at this speed (force pattern slid {drift:.0f} deg "
+                      "against the step count). Stopping the sweep here: faster speeds slip more.")
+                break
         d.stop_motor(cfg)
         d.stream_off()
         if not has_index and args.check_slip:

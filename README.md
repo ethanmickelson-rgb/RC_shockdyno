@@ -136,6 +136,7 @@ Each run makes a folder in `runs/`.
 |---|---|
 | `matlab_table.txt` | `DAMP_V`, `DAMP_COMP`, `DAMP_REB` lines in in/s and lb, ready to paste into `matlab/quarter_car/quarter_car_tabulated.m` (in the Personal-Work repo). |
 | `summary.json` | Compression and rebound damping in N·s/m and lb·s/in (MICKSUS takes lb·s/in), static force, seal friction, zero drift, temperatures. |
+| Checks in every run | **Skipped steps:** without an index sensor, each speed checks that the force pattern stays put against the step count. If it slides more than 10°, the motor skipped steps: that speed is left out of the fit and the tables, and the sweep stops there. **Lost motion:** the summary reports how far the crank turns after each end of the stroke before the force picks up, in mm. A tight rig reads about 0.3 mm; more is slot clearance or slop. |
 | `fv_table.csv` | Force vs speed, SI and inch units. Negative speed is rebound. |
 | `loops.csv` | The averaged cycle at every speed. |
 | `plot.png` | Force vs speed and force vs travel. |
