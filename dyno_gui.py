@@ -749,6 +749,16 @@ class MainWindow(QtWidgets.QMainWindow):
         res_row.addWidget(self.open_btn)
         res_row.addWidget(self.folder_btn)
         left.addLayout(res_row)
+        cmp_row = QtWidgets.QHBoxLayout()
+        self.compare_btn = QtWidgets.QPushButton("Compare with a saved run...")
+        self.compare_btn.setToolTip("Overlay another run on the damping plot (up to 8 runs)")
+        self.clear_cmp_btn = QtWidgets.QPushButton("Clear comparison")
+        self.clear_cmp_btn.setEnabled(False)
+        cmp_row.addWidget(self.compare_btn)
+        cmp_row.addWidget(self.clear_cmp_btn)
+        left.addLayout(cmp_row)
+        self.current = None                      # the run shown first on the damping plot
+        self.overlay = []                        # extra runs to compare: [(label, res), ...]
         left.addStretch(1)
 
         right = QtWidgets.QSplitter(QtCore.Qt.Vertical)
@@ -791,6 +801,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.run_btn.clicked.connect(self.run_sweep)
         self.open_btn.clicked.connect(self.open_run)
         self.folder_btn.clicked.connect(self.show_files)
+        self.compare_btn.clicked.connect(self.add_compare)
+        self.clear_cmp_btn.clicked.connect(self.clear_compare)
 
         w = self.w
         w.log.connect(self.add_log)
@@ -997,22 +1009,59 @@ class MainWindow(QtWidgets.QMainWindow):
         self.w.ask("run", name=name, speeds=self.speeds_edit.text(), note=self.note_edit.text(),
                    check_slip=self.slip_chk.isChecked() and not self.info.get("idx"))
 
-    def open_run(self):
+    def pick_run(self, title):
+        """Ask for a run folder and load its summary.json. None if cancelled or unreadable."""
         folder = QtWidgets.QFileDialog.getExistingDirectory(self, "Pick a run folder", os.path.join(HERE, "runs"))
         if not folder:
-            return
+            return None
         try:
             with open(os.path.join(folder, "summary.json")) as f:
                 res = json.load(f)
+            D.pvp_curves(res)                    # has the tables the plot needs
         except Exception as e:
-            QtWidgets.QMessageBox.warning(self, "Open run", f"No summary.json in that folder ({e}).")
-            return
+            QtWidgets.QMessageBox.warning(self, title, f"Could not read a run from that folder ({type(e).__name__}: {e}).")
+            return None
         res["folder"] = folder
+        return res
+
+    def open_run(self):
+        res = self.pick_run("Open run")
+        if res is None:
+            return
         try:
             self.draw_results(res)
         except Exception as e:
             self.draw_results(None)
             QtWidgets.QMessageBox.warning(self, "Open run", f"Could not plot that run ({type(e).__name__}: {e}).")
+
+    def run_label(self, res, taken):
+        label = res.get("name") or os.path.basename(res.get("folder", "")) or "run"
+        if label in taken and res.get("folder"):
+            label = os.path.basename(res["folder"])
+        return label
+
+    def add_compare(self):
+        if (self.current is not None) + len(self.overlay) >= len(D.RUN_COLORS):
+            QtWidgets.QMessageBox.information(self, "Compare runs", f"The plot holds {len(D.RUN_COLORS)} runs at once. "
+                                              "Clear the comparison to start again.")
+            return
+        res = self.pick_run("Compare runs")
+        if res is None:
+            return
+        shown = [r for _, r in self.overlay] + ([self.current] if self.current else [])
+        if any(r.get("folder") and os.path.samefile(r["folder"], res["folder"]) for r in shown
+               if os.path.isdir(r.get("folder", ""))):
+            QtWidgets.QMessageBox.information(self, "Compare runs", "That run is already on the plot.")
+            return
+        taken = [lab for lab, _ in self.overlay]
+        if self.current:
+            taken.append(self.run_label(self.current, []))
+        self.overlay.append((self.run_label(res, taken), res))
+        self.draw_results(self.current)
+
+    def clear_compare(self):
+        self.overlay = []
+        self.draw_results(self.current)
 
     def show_files(self):
         folder = getattr(self, "last_folder", None)
@@ -1095,33 +1144,28 @@ class MainWindow(QtWidgets.QMainWindow):
             self.force_sub.setText("not calibrated")
 
     def draw_results(self, res):
+        """Damping plot in the AFCO layout: compression above zero, rebound below,
+        speed from 0. res is the run shown first; saved runs in self.overlay follow."""
+        self.current = res
         ax = self.res_plot.ax
         ax.clear()
-        title = "Force vs speed (last run)"
-        if res:
-            title = f"Force vs speed: {res.get('name') or os.path.basename(res.get('folder', ''))}"
-        style(ax, title, "shaft speed, m/s (compression positive)", "damping force, N")
-        if res:
-            v = np.array(res["v_table"])
-            fd = np.array(res["F_damp_table"])
-            fr = res.get("friction_N", 0.0)
-            for mask, col, c, sign, label in ((v > 0, D.BLUE, res["c_comp_Nsm"], 1, "Compression"),
-                                              (v < 0, D.ORANGE, res["c_reb_Nsm"], -1, "Rebound")):
-                if not mask.any():
-                    continue
-                vv = np.array([0, v[mask][np.argmax(np.abs(v[mask]))]])
-                ax.plot(vv, sign * fr + c * vv, color=col, linewidth=2)
-                ax.plot(v[mask], fd[mask], "o", color=col, markersize=7, markeredgecolor=D.SURFACE,
-                        markeredgewidth=1.2, label=f"{label}: {c:.1f} N·s/m ({c / D.NSM_PER_LBSIN:.3f} lb·s/in)")
-            ax.axhline(0, color=D.INK2, linewidth=0.8)
-            ax.axvline(0, color=D.INK2, linewidth=0.8)
-            ax.legend(frameon=False, loc="upper left", fontsize=8.5)
-            if res.get("folder"):
-                self.last_folder = res["folder"]
-                self.folder_btn.setEnabled(True)
+        runs = ([(self.run_label(res, []), res)] if res else []) + self.overlay
+        if len(runs) == 1:
+            title = f"Damping force at peak speed: {runs[0][0]}"
+        elif runs:
+            title = f"Damping force at peak speed: {len(runs)} runs"
+        else:
+            title = "Damping force at peak speed"
+        style(ax, title, "shaft speed, m/s", "damping force, N (comp +, reb -)")
+        if runs:
+            D.draw_pvp(ax, runs, res.get("expected") if (res and len(runs) == 1) else None)
         else:
             ax.text(0.5, 0.5, "Run a test sweep, or open a saved run", transform=ax.transAxes,
                     ha="center", va="center", color=D.INK2, fontsize=10)
+        if res and res.get("folder"):
+            self.last_folder = res["folder"]
+            self.folder_btn.setEnabled(True)
+        self.clear_cmp_btn.setEnabled(bool(self.overlay))
         self.res_plot.draw_idle()
 
     def closeEvent(self, ev):

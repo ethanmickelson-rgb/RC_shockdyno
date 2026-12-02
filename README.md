@@ -52,8 +52,9 @@ Double-click `dyno_gui.bat`. The first time it installs PySide6 and matplotlib (
 | **STOP** (or the Esc key) | Stops the motor at once and turns the driver off, whatever is running, including a test sweep. |
 | Jog the motor | Set a peak shaft speed (box or slider; it shows rev/s and rpm), **Run at this speed**, **Ramp to a stop**, Reverse. While the motor turns the PC watchdog is armed: if the window freezes or crashes, the dyno stops itself within 2 s and the log says so. Closing the window stops the motor too. After a stop the motor ramps down, then the driver switches off so the motor stays cool. Reverse waits for the ramp-down to finish (the firmware refuses a direction change while the crank turns). Zero, Calibrate and Board test are refused while the motor turns. |
 | Load cell | Big force readout, **Live view** (force vs time plot, last 10 s), **Zero**, **Calibrate...** (a step-by-step dialog with known masses). Before calibrating it shows raw counts. |
-| Test sweep | Name, speeds, a note, then **Run test sweep**. The progress bar counts the speeds; the force vs speed plot fills in when it finishes, with compression and rebound damping in N·s/m and lb·s/in. Files are saved in `runs` exactly as from the menu. |
+| Test sweep | Name, speeds, a note, then **Run test sweep**. The progress bar counts the speeds; the damping plot fills in when it finishes. It uses the AFCO / Roehrig peak velocity layout: speed from 0 on the x axis, compression force above zero, rebound force below, with each run's compression and rebound slopes (N·s/m) in the legend. Files are saved in `runs` exactly as from the menu. |
 | Open a saved run... / Show files | Plot any earlier run folder again, or open the folder with its CSV, MATLAB table and plot. |
+| Compare with a saved run... / Clear comparison | Overlay up to 8 runs on the damping plot, one colour and marker each, like a clicker sweep on an AFCO sheet. A new sweep keeps the comparison runs on the plot. |
 | Log (bottom right) | Everything the dyno and the script report. |
 
 **Yellow note under the top bar:** the load cell ADC is running at a different rate than the sketch says (usually a stock HX711 at 10 samples/s with `HX711_SPS 80`). Everything still works on the measured rate; fix the sketch (or do the RATE pin change) when convenient. At 10 samples/s damping reads low above about 0.02 m/s.
@@ -139,7 +140,7 @@ Each run makes a folder in `runs/`.
 | Checks in every run | **Skipped steps:** without an index sensor, each speed checks that the force pattern stays put against the step count. If it slides more than 10°, the motor skipped steps: that speed is left out of the fit and the tables, and the sweep stops there. **Lost motion:** the summary reports how far the crank turns after each end of the stroke before the force picks up, in mm. A tight rig reads about 0.3 mm; more is slot clearance or slop. |
 | `fv_table.csv` | Force vs speed, SI and inch units. Negative speed is rebound. |
 | `loops.csv` | The averaged cycle at every speed. |
-| `plot.png` | Force vs speed and force vs travel. |
+| `plot.png` | Damping force at peak speed (AFCO layout: compression up, rebound down) and force vs travel. |
 | `raw.npz` | Every sample. `py dyno.py analyze runs/<folder>` redoes the math. |
 
 How the numbers are made:

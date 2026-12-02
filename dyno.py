@@ -959,6 +959,56 @@ def hole_piston_force(v, holes, hole_mm, cst, bore_mm=13.0, shaft_mm=3.0, piston
 BLUE, ORANGE = "#2a78d6", "#eb6834"
 SURFACE, INK, INK2, GRID = "#fcfcfb", "#0b0b0b", "#52514e", "#e4e3df"
 SPEED_RAMP = ["#c5dcf5", "#9cc3ee", "#72a9e6", "#4a90dd", "#2a78d6", "#1f61b3", "#174b8c", "#103766"]
+# One colour and one marker per run when runs are overlaid (validated categorical
+# order; the marker shape keeps runs apart for colour-blind readers and in print).
+RUN_COLORS = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"]
+RUN_MARKERS = ["o", "s", "^", "D", "v", "P", "X", "*"]
+
+
+def pvp_curves(res):
+    """Peak velocity curves in the AFCO / Roehrig layout: speed from 0 up,
+    compression force positive, rebound force negative, each starting at (0, 0)."""
+    v = np.asarray(res["v_table"], float)
+    f = np.asarray(res["F_damp_table"], float)
+    c, r = v > 0, v < 0
+    oc, orb = np.argsort(v[c]), np.argsort(-v[r])
+    vc = np.concatenate([[0.0], v[c][oc]])
+    fc = np.concatenate([[0.0], f[c][oc]])
+    vr = np.concatenate([[0.0], -v[r][orb]])
+    fr = np.concatenate([[0.0], f[r][orb]])
+    return vc, fc, vr, fr
+
+
+def draw_pvp(ax, runs, expected=None):
+    """Draw runs as AFCO-style peak velocity curves on ax: compression above the
+    zero line, rebound below, both against speed from 0. runs = [(label, res), ...],
+    at most len(RUN_COLORS). Returns the top speed drawn (0 if nothing)."""
+    vmax, drawn = 0.0, 0
+    for i, (label, res) in enumerate(runs[:len(RUN_COLORS)]):
+        vc, fc, vr, fr = pvp_curves(res)
+        if len(vc) < 2 and len(vr) < 2:
+            continue
+        cc, cr = res.get("c_comp_Nsm"), res.get("c_reb_Nsm")
+        if cc is not None and cr is not None:
+            label = f"{label}   {cc:.1f} / {cr:.1f} N·s/m"
+        kw = dict(color=RUN_COLORS[i], linewidth=2, marker=RUN_MARKERS[i], markersize=6,
+                  markevery=slice(1, None), markeredgecolor=SURFACE, markeredgewidth=1)
+        ax.plot(vc, fc, label=label, **kw)
+        ax.plot(vr, fr, **kw)
+        vmax = max(vmax, float(vc.max()), float(vr.max()))
+        drawn += 1
+    if expected and vmax > 0:
+        ve = np.linspace(0, vmax, 61)
+        ax.plot(ve, hole_piston_force(ve, **expected), color=INK2, linewidth=1.2, linestyle="--",
+                label=f"Estimate: {expected['holes']} x {expected['hole_mm']} mm holes, {expected['cst']:.0f} cSt")
+        ax.plot(ve, hole_piston_force(-ve, **expected), color=INK2, linewidth=1.2, linestyle="--")
+    ax.axhline(0, color=INK2, linewidth=0.8)
+    ax.set_xlim(0, vmax * 1.04 if vmax > 0 else 0.25)
+    if vmax > 0:
+        where = dict(loc="upper left") if drawn <= 3 else dict(loc="upper left", bbox_to_anchor=(1.01, 1.0))
+        ax.legend(frameon=False, fontsize=8.5, title="compression / rebound slope", title_fontsize=8,
+                  alignment="left", **where)    # past 3 runs the list would cover the rebound curves
+    return vmax
 
 
 def write_outputs(res, folder, name, meta):
@@ -1022,35 +1072,11 @@ def plot(res, path, name):
         a.grid(True, color=GRID, linewidth=0.8)
         a.set_axisbelow(True)
 
-    v = np.array(res["v_table"])
-    fd = np.array(res["F_damp_table"])
-    comp, reb = v > 0, v < 0
     clean = [s for s in res["stages"] if not s.get("slipped")] or res["stages"]
-    top = clean[-1]
-    lf = np.array([np.nan if q is None else q for q in top["loop_F"]]) - top["static_N"]
-    a1.plot(np.append(top["loop_v"], top["loop_v"][0]), np.append(lf, lf[0]),
-            color="#b9b8b2", linewidth=1.2, zorder=1)
-    fr = res["friction_N"]
-    for mask, col, c, sign, label in ((comp, BLUE, res["c_comp_Nsm"], 1, "Compression"),
-                                      (reb, ORANGE, res["c_reb_Nsm"], -1, "Rebound")):
-        vv = np.array([0, v[mask][np.argmax(np.abs(v[mask]))]])
-        a1.plot(vv, sign * fr + c * vv, color=col, linewidth=2, zorder=2)
-        a1.plot(v[mask], fd[mask], "o", color=col, markersize=8, markeredgecolor=SURFACE,
-                markeredgewidth=1.5, zorder=3,
-                label=f"{label}: {c:.1f} N·s/m ({c / NSM_PER_LBSIN:.3f} lb·s/in)")
-    exp = res.get("expected")
-    if exp:
-        ve = np.linspace(-np.max(np.abs(v)), np.max(np.abs(v)), 81)
-        a1.plot(ve, hole_piston_force(ve, **exp), color=INK2, linewidth=1.2, linestyle="--",
-                zorder=1, label=f"Estimate: {exp['holes']} x {exp['hole_mm']} mm holes, {exp['cst']:.0f} cSt")
-    a1.axhline(0, color=INK2, linewidth=0.8)
-    a1.axvline(0, color=INK2, linewidth=0.8)
-    a1.set_xlabel("Shaft speed, m/s (compression positive)")
-    a1.set_ylabel("Damping force, N")
+    draw_pvp(a1, [(name, res)], res.get("expected"))
+    a1.set_xlabel("Shaft speed, m/s")
+    a1.set_ylabel("Damping force, N (compression +, rebound -)")
     a1.set_title("Damping force at peak shaft speed", loc="left", fontsize=11)
-    a1.legend(frameon=False, loc="upper left")
-    a1.text(0.99, 0.02, "Grey loop: full cycle at top speed", transform=a1.transAxes,
-            ha="right", va="bottom", fontsize=8, color=INK2)
 
     n = len(clean)
     for i, s in enumerate(clean):
