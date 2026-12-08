@@ -21,6 +21,7 @@ import os
 import queue
 import re
 import sys
+import textwrap
 import threading
 import time
 
@@ -37,6 +38,7 @@ except ImportError as e:
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import dyno as D  # noqa: E402
+import quarter_car as Q  # noqa: E402
 
 LIVE_SECONDS = 10.0
 STAGE_LINE = re.compile(r"^\s+\d+\.\d+ m/s\s+\(\d")
@@ -607,6 +609,369 @@ class CalibrateDialog(QtWidgets.QDialog):
 
 
 # ----------------------------------------------------------------------------
+# Quarter car dialog
+# ----------------------------------------------------------------------------
+
+class QuarterCarDialog(QtWidgets.QDialog):
+    """MICKSUS's quarter-car Bode plots for the RC car, fed by the runs on the
+    damping plot. Each run is a band between its compression and rebound slopes."""
+
+    MASS, RATE, RATIO, PCT, DAMP, FORCE = range(6)
+    UNITS = {MASS: ("kg", "lb", 3, 3), RATE: ("N/mm", "lb/in", 3, 2), RATIO: ("", "", 3, 3),
+             PCT: (" %", " %", 1, 1), DAMP: ("N·s/m", "lb·s/in", 1, 3), FORCE: ("N", "lbf", 2, 3)}
+    LBF_N = 4.4482216
+
+    def __init__(self, runs_fn, inputs_path, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Quarter car: damping ratio and frequency response")
+        self.resize(1300, 860)
+        self.runs_fn = runs_fn
+        self.path = inputs_path
+        self.inp = Q.load_inputs(inputs_path)
+        self.imperial = False
+        self.spins = {}
+        self.last = None
+        outer = QtWidgets.QHBoxLayout(self)
+
+        side = QtWidgets.QVBoxLayout()
+        outer.addLayout(side, 0)
+        box = QtWidgets.QGroupBox("Units and corner")
+        g = QtWidgets.QGridLayout(box)
+        self.metric_rb = QtWidgets.QRadioButton("Metric")
+        self.imperial_rb = QtWidgets.QRadioButton("Imperial")
+        self.metric_rb.setChecked(True)
+        self.front_rb = QtWidgets.QRadioButton("Front")
+        self.rear_rb = QtWidgets.QRadioButton("Rear")
+        self.front_rb.setChecked(True)
+        ug, cg = QtWidgets.QButtonGroup(self), QtWidgets.QButtonGroup(self)
+        for b in (self.metric_rb, self.imperial_rb):
+            ug.addButton(b)
+        for b in (self.front_rb, self.rear_rb):
+            cg.addButton(b)
+        g.addWidget(QtWidgets.QLabel("Units"), 0, 0)
+        g.addWidget(self.metric_rb, 0, 1)
+        g.addWidget(self.imperial_rb, 0, 2)
+        g.addWidget(QtWidgets.QLabel("Shock goes on the"), 1, 0)
+        g.addWidget(self.front_rb, 1, 1)
+        g.addWidget(self.rear_rb, 1, 2)
+        side.addWidget(box)
+
+        box = QtWidgets.QGroupBox("Car")
+        g = QtWidgets.QGridLayout(box)
+        g.addWidget(QtWidgets.QLabel("Total mass"), 0, 0)
+        g.addWidget(self.spin("total_kg", self.MASS, 0.05, 100), 0, 1, 1, 2)
+        g.addWidget(QtWidgets.QLabel("Front weight"), 1, 0)
+        g.addWidget(self.spin("front_pct", self.PCT, 1, 99), 1, 1, 1, 2)
+        g.addWidget(QtWidgets.QLabel("<b>Front</b>"), 2, 1)
+        g.addWidget(QtWidgets.QLabel("<b>Rear</b>"), 2, 2)
+        rows = [("Unsprung mass, per corner", "unsprung_kg", self.MASS, 0.001, 50,
+                 "Wheel, hub, carrier, and about half the arms and shock"),
+                ("Spring rate at the shock", "spring_nmm", self.RATE, 0.01, 100,
+                 "The coil spring's own rate"),
+                ("Motion ratio", "mr", self.RATIO, 0.05, 3,
+                 "Shock travel ÷ wheel travel. Move the wheel 10 mm and measure how much the "
+                 "shock shortens. Damping and spring rate at the wheel go with MR²"),
+                ("Tire vertical rate", "tire_nmm", self.RATE, 0.1, 1000,
+                 "Load per deflection of the tire alone")]
+        for i, (lab, key, kind, lo, hi, tip) in enumerate(rows, start=3):
+            ql = QtWidgets.QLabel(lab)
+            ql.setToolTip(tip)
+            g.addWidget(ql, i, 0)
+            g.addWidget(self.spin(key + "_f", kind, lo, hi, tip), i, 1)
+            g.addWidget(self.spin(key + "_r", kind, lo, hi, tip), i, 2)
+        side.addWidget(box)
+
+        box = QtWidgets.QGroupBox("Damping when no run is on the plot (at the shock)")
+        g = QtWidgets.QGridLayout(box)
+        g.addWidget(QtWidgets.QLabel("Compression"), 0, 0)
+        g.addWidget(self.spin("c_comp_nsm", self.DAMP, 0.1, 5000), 0, 1)
+        g.addWidget(QtWidgets.QLabel("Rebound"), 1, 0)
+        g.addWidget(self.spin("c_reb_nsm", self.DAMP, 0.1, 5000), 1, 1)
+        g.addWidget(QtWidgets.QLabel("Seal friction"), 2, 0)
+        g.addWidget(self.spin("friction_n", self.FORCE, 0, 100), 2, 1)
+        side.addWidget(box)
+
+        row = QtWidgets.QHBoxLayout()
+        self.spacing_lbl = QtWidgets.QLabel()
+        self.spacing = QtWidgets.QLineEdit()
+        self.spacing.setToolTip("Bump-to-bump spacings, comma separated. Each gives the speed "
+                                "at which those bumps drive the body mode and wheel hop")
+        row.addWidget(self.spacing_lbl)
+        row.addWidget(self.spacing, 1)
+        side.addLayout(row)
+        row = QtWidgets.QHBoxLayout()
+        self.reset_btn = QtWidgets.QPushButton("Reset to buggy defaults")
+        self.matlab_btn = QtWidgets.QPushButton("Write MATLAB script...")
+        self.matlab_btn.setToolTip("A script with these numbers that runs tf, bode, pzmap and step")
+        row.addWidget(self.reset_btn)
+        row.addWidget(self.matlab_btn)
+        side.addLayout(row)
+        note = QtWidgets.QLabel("The runs on the damping plot are drawn as bands between their compression "
+                                "and rebound slopes. Total mass, split and tire rates are the buggy's "
+                                "measured numbers; unsprung mass, spring rate and motion ratio start as "
+                                "placeholders.")
+        note.setWordWrap(True)
+        note.setStyleSheet(f"color: {D.INK2}")
+        side.addWidget(note)
+        side.addStretch(1)
+
+        split = QtWidgets.QSplitter(QtCore.Qt.Vertical)
+        outer.addWidget(split, 1)
+        self.fig = Figure(figsize=(8, 6), dpi=100, facecolor=D.SURFACE, layout="constrained")
+        self.canvas = Canvas(self.fig)
+        self.axes = [self.fig.add_subplot(2, 2, i + 1) for i in range(4)]
+        split.addWidget(self.canvas)
+        self.text = QtWidgets.QPlainTextEdit()
+        self.text.setReadOnly(True)
+        self.text.setFont(QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.FixedFont))
+        self.text.setLineWrapMode(QtWidgets.QPlainTextEdit.NoWrap)
+        split.addWidget(self.text)
+        split.setSizes([560, 300])
+
+        self.refresh_fields()
+        for b in (self.metric_rb, self.imperial_rb):
+            b.toggled.connect(self.units_changed)
+        self.front_rb.toggled.connect(self.recompute)
+        self.spacing.editingFinished.connect(self.spacing_changed)
+        self.reset_btn.clicked.connect(self.reset)
+        self.matlab_btn.clicked.connect(self.write_matlab)
+        self.recompute()
+
+    # ---- fields --------------------------------------------------------
+    def spin(self, key, kind, lo, hi, tip=""):
+        s = QtWidgets.QDoubleSpinBox()
+        s.setKeyboardTracking(False)
+        s.setToolTip(tip)
+        s.setProperty("lo_hi", (lo, hi))
+        s.valueChanged.connect(lambda v, k=key, kd=kind: self.edited(k, kd, v))
+        self.spins[key] = (s, kind)
+        return s
+
+    def to_disp(self, kind, v):
+        if not self.imperial:
+            return v
+        return {self.MASS: v / Q.LB_KG, self.RATE: v / Q.LBIN_NMM, self.DAMP: v / Q.LBSIN_NSM,
+                self.FORCE: v / self.LBF_N}.get(kind, v)
+
+    def from_disp(self, kind, v):
+        if not self.imperial:
+            return v
+        return {self.MASS: v * Q.LB_KG, self.RATE: v * Q.LBIN_NMM, self.DAMP: v * Q.LBSIN_NSM,
+                self.FORCE: v * self.LBF_N}.get(kind, v)
+
+    def refresh_fields(self):
+        for key, (s, kind) in self.spins.items():
+            met, imp, dm, di = self.UNITS[kind]
+            unit = imp if self.imperial else met
+            lo, hi = s.property("lo_hi")
+            s.blockSignals(True)
+            s.setDecimals(di if self.imperial else dm)
+            s.setRange(self.to_disp(kind, lo), self.to_disp(kind, hi))
+            s.setSuffix(unit if unit.startswith(" ") or not unit else " " + unit)
+            s.setSingleStep(10 ** -(di if self.imperial else dm) * (10 if kind != self.PCT else 10))
+            s.setValue(self.to_disp(kind, float(self.inp[key])))
+            s.blockSignals(False)
+        mm = self.spacings_mm()
+        self.spacing_lbl.setText("Bump spacing, " + ("in" if self.imperial else "mm"))
+        conv = (lambda v: v / Q.IN_MM) if self.imperial else (lambda v: v)
+        self.spacing.setText(", ".join(f"{conv(v):g}" for v in mm))
+
+    def spacings_mm(self):
+        out = []
+        for tok in str(self.inp.get("spacing_mm", "")).split(","):
+            try:
+                v = float(tok)
+            except ValueError:
+                continue
+            if v > 0:
+                out.append(v)
+        return out
+
+    def edited(self, key, kind, v):
+        self.inp[key] = self.from_disp(kind, v)
+        Q.save_inputs(self.path, self.inp)
+        self.recompute()
+
+    def spacing_changed(self):
+        vals = []
+        for tok in self.spacing.text().split(","):
+            try:
+                v = float(tok)
+            except ValueError:
+                continue
+            if v > 0:
+                vals.append(v * Q.IN_MM if self.imperial else v)
+        self.inp["spacing_mm"] = ", ".join(f"{v:.6g}" for v in vals)
+        Q.save_inputs(self.path, self.inp)
+        self.recompute()
+
+    def units_changed(self):
+        self.imperial = self.imperial_rb.isChecked()
+        self.refresh_fields()
+        self.recompute()
+
+    def reset(self):
+        self.inp = dict(Q.RC_DEFAULTS)
+        Q.save_inputs(self.path, self.inp)
+        self.refresh_fields()
+        self.recompute()
+
+    # ---- model ---------------------------------------------------------
+    def entries(self):
+        """[(label, colour, c_comp, c_reb, friction)] at the shock, SI."""
+        out = []
+        for i, (lab, res) in enumerate(self.runs_fn()[:len(D.RUN_COLORS)]):
+            cc, cr = res.get("c_comp_Nsm"), res.get("c_reb_Nsm")
+            if cc is None or cr is None:
+                continue
+            out.append((lab, D.RUN_COLORS[i], float(cc), float(cr), res.get("friction_N")))
+        if not out:
+            out.append(("typed-in damping", D.RUN_COLORS[0], self.inp["c_comp_nsm"],
+                        self.inp["c_reb_nsm"], self.inp["friction_n"]))
+        return out
+
+    def fmt(self, kind, v, dec=None):
+        met, imp, dm, di = self.UNITS[kind]
+        unit = (imp if self.imperial else met).strip()
+        d = dec if dec is not None else (di if self.imperial else dm)
+        return f"{self.to_disp(kind, v):.{d}f} {unit}".strip()
+
+    def recompute(self):
+        axle = "f" if self.front_rb.isChecked() else "r"
+        side = "Front" if axle == "f" else "Rear"
+        items = []
+        try:
+            for lab, col, cc, cr, fr in self.entries():
+                items.append((lab, col, Q.corner_from_inputs(self.inp, axle, cc, cr), cc, cr, fr))
+        except ValueError as e:
+            for ax in self.axes:
+                ax.clear()
+            self.canvas.draw_idle()
+            self.text.setPlainText(f"Cannot build the {side.lower()} corner: {e}.")
+            self.last = None
+            return
+        self.last = (axle, items)
+        f = Q.frequencies()
+        acc_scale = 0.0254 if self.imperial else 0.001          # g per m -> g per in / per mm
+        unit = "in" if self.imperial else "mm"
+        ylabels = {"body_accel": f"g per {unit} of road"}
+        body, hop = items[0][2].modes_hz()
+        for ax, (key, title) in zip(self.axes, Q.CHANNELS):
+            ax.clear()
+            style(ax, title, "frequency, Hz", ylabels.get(key, f"{unit} per {unit} of road"))
+            for lab, col, corner, cc, cr, fr in items:
+                b = corner.band(f)
+                k = acc_scale if key == "body_accel" else 1.0
+                lo, hi = b[key + "_min"] * k, b[key + "_max"] * k
+                ax.fill_between(f, lo, hi, color=col, alpha=0.22, linewidth=0)
+                ax.plot(f, 0.5 * (lo + hi), color=col, linewidth=1.6, label=lab)
+            ax.axvline(body, color=D.INK2, linewidth=0.9, linestyle=":")
+            ax.axvline(hop, color=D.INK2, linewidth=0.9, linestyle="--")
+            ax.set_xscale("log")
+            ax.set_xlim(f[0], f[-1])
+            ax.set_ylim(bottom=0)
+        self.axes[2].axhline(1.0, color=D.INK2, linewidth=0.8, linestyle="-.")
+        self.axes[0].legend(frameon=False, fontsize=8, loc="upper left")
+        self.canvas.draw_idle()
+        self.text.setPlainText(self.report(side, axle, items, body, hop))
+
+    def report(self, side, axle, items, body, hop):
+        inp = self.inp
+        c0 = items[0][2]
+        mr = inp["mr_" + axle]
+        corner_total = c0.sprung_kg + c0.unsprung_kg
+        L = [f"{side} corner: sprung {self.fmt(self.MASS, c0.sprung_kg)}, unsprung "
+             f"{self.fmt(self.MASS, c0.unsprung_kg)} (corner {self.fmt(self.MASS, corner_total)} of "
+             f"{self.fmt(self.MASS, inp['total_kg'])}, {inp['front_pct']:.1f} % front)",
+             f"At the wheel: spring {self.fmt(self.RATE, c0.wheel_rate / 1000)} "
+             f"({self.fmt(self.RATE, inp['spring_nmm_' + axle])} x {mr:.3f}²), tire "
+             f"{self.fmt(self.RATE, c0.tire_rate / 1000)}, critical damping {self.fmt(self.DAMP, c0.critical)}",
+             f"Body mode {body:.2f} Hz (dotted), wheel hop {hop:.2f} Hz (dashed), undamped",
+             "",
+             f"{'Run':<26}{'shock comp / reb':>22}{'wheel comp / reb':>22}{'zeta comp / reb':>18}   friction at the wheel"]
+        u = (self.UNITS[self.DAMP][1] if self.imperial else self.UNITS[self.DAMP][0])
+        d = 3 if self.imperial else 1
+        fric_notes = []
+        for lab, col, corner, cc, cr, fr in items:
+            sh = f"{self.to_disp(self.DAMP, cc):.{d}f} / {self.to_disp(self.DAMP, cr):.{d}f}"
+            wh = f"{self.to_disp(self.DAMP, corner.c_bump):.{d}f} / {self.to_disp(self.DAMP, corner.c_reb):.{d}f}"
+            if fr is None:
+                ftxt = "not in this run"
+            else:
+                share = fr * mr / (corner.sprung_kg * Q.G)
+                ftxt = f"{self.fmt(self.FORCE, fr * mr)} = {100 * share:.0f} % of corner weight"
+                fric_notes.append(share)
+            L.append(f"{lab[:25]:<26}{sh:>22}{wh:>22}{corner.zeta_bump:>9.2f} / {corner.zeta_reb:<6.2f}   {ftxt}")
+        L.append(f"(damping in {u})")
+        L.append("")
+        L.append("Poles at compression damping, as MATLAB's damp() lists them (rad/s, natural frequency, zeta):")
+        for lab, col, corner, cc, cr, fr in items:
+            parts = []
+            for p, fn, z in corner.poles(corner.c_bump):
+                ptxt = f"{p.real:.1f}" if abs(p.imag) < 1e-9 else f"{p.real:.1f} ± {p.imag:.1f}i"
+                parts.append(f"{ptxt} ({fn:.2f} Hz, {z:.2f})")
+            L.append(f"  {lab[:25]:<26}" + "   ".join(parts))
+        L.append("")
+        notes = []
+        zmax = max(max(c.zeta_bump, c.zeta_reb) for _, _, c, _, _, _ in items)
+        zmin = min(min(c.zeta_bump, c.zeta_reb) for _, _, c, _, _, _ in items)
+        if zmax > 1.0:
+            notes.append("zeta above 1: the body mode is overdamped (two real poles, no body resonance). "
+                         "Above the body mode a stiff damper passes road input into the body, so "
+                         "isolation suffers until wheel hop.")
+        elif zmin < 0.3:
+            notes.append("zeta below 0.3: expect a clear body resonance peak.")
+        sp = self.spacings_mm()
+        if sp:
+            rows = []
+            for s_mm, vb, vh in Q.bump_speeds(c0, [v / 1000 for v in sp]):
+                if self.imperial:
+                    rows.append(f"{s_mm * 1000 / Q.IN_MM:g} in: body {vb / 0.44704:.1f} mph, hop {vh / 0.44704:.1f} mph")
+                else:
+                    rows.append(f"{s_mm * 1000:g} mm: body {vb:.2f} m/s, hop {vh:.1f} m/s ({vh * 3.6:.0f} km/h)")
+            notes.append("Speeds at which evenly spaced bumps drive each mode: " + "; ".join(rows) + ".")
+        if fric_notes and max(fric_notes) > 0.05:
+            notes.append(f"Seal friction is up to {100 * max(fric_notes):.0f} % of the corner weight. Small "
+                         "bumps may not move the suspension at all, so the linear model over-promises "
+                         "isolation for them.")
+        left = [k for k in Q.placeholders_left(inp) if k.endswith("_" + axle)]
+        if left:
+            names = {"unsprung_kg": "unsprung mass", "spring_nmm": "spring rate", "mr": "motion ratio"}
+            notes.append("Still placeholders for this corner: "
+                         + ", ".join(names[k[:-2]] for k in left)
+                         + ". Measure them before trusting zeta: it goes with MR².")
+        L += ["Notes:"] + [textwrap.fill(n, 110, initial_indent="- ", subsequent_indent="  ") for n in notes]
+        return "\n".join(L)
+
+    # ---- MATLAB --------------------------------------------------------
+    def write_matlab(self):
+        if not self.last:
+            return
+        axle, items = self.last
+        side = "front" if axle == "f" else "rear"
+        runs = self.runs_fn()
+        folder = runs[0][1].get("folder") if runs and runs[0][1].get("folder") else HERE
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Write MATLAB script", os.path.join(folder, f"quarter_car_{side}.m"), "MATLAB script (*.m)")
+        if not path:
+            return
+        corner = items[0][2]
+        txt = Q.matlab_script(side, corner, [(lab, cc, cr) for lab, _, _, cc, cr, _ in items],
+                              self.inp["mr_" + axle], self.inp["spring_nmm_" + axle],
+                              time.strftime("%Y-%m-%d %H:%M"))
+        try:
+            with open(path, "w") as fh:
+                fh.write(txt)
+        except OSError as e:
+            QtWidgets.QMessageBox.warning(self, "MATLAB script", f"Could not write it ({e}).")
+            return
+        name = os.path.splitext(os.path.basename(path))[0]
+        QtWidgets.QMessageBox.information(
+            self, "MATLAB script", f"Saved {path}\n\nIn MATLAB, cd to that folder and run:  {name}\n"
+            "(MATLAB script names can't have spaces or dashes.)")
+
+
+# ----------------------------------------------------------------------------
 # Main window
 # ----------------------------------------------------------------------------
 
@@ -757,6 +1122,11 @@ class MainWindow(QtWidgets.QMainWindow):
         cmp_row.addWidget(self.compare_btn)
         cmp_row.addWidget(self.clear_cmp_btn)
         left.addLayout(cmp_row)
+        self.qc_btn = QtWidgets.QPushButton("Quarter car: damping ratio and Bode...")
+        self.qc_btn.setToolTip("MICKSUS's quarter-car frequency response for the RC car, "
+                               "using the runs on the damping plot")
+        left.addWidget(self.qc_btn)
+        self.qc_dialog = None
         self.current = None                      # the run shown first on the damping plot
         self.overlay = []                        # extra runs to compare: [(label, res), ...]
         left.addStretch(1)
@@ -803,6 +1173,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.folder_btn.clicked.connect(self.show_files)
         self.compare_btn.clicked.connect(self.add_compare)
         self.clear_cmp_btn.clicked.connect(self.clear_compare)
+        self.qc_btn.clicked.connect(self.open_quarter_car)
 
         w = self.w
         w.log.connect(self.add_log)
@@ -1167,6 +1538,20 @@ class MainWindow(QtWidgets.QMainWindow):
             self.folder_btn.setEnabled(True)
         self.clear_cmp_btn.setEnabled(bool(self.overlay))
         self.res_plot.draw_idle()
+        if self.qc_dialog is not None and self.qc_dialog.isVisible():
+            self.qc_dialog.recompute()
+
+    def plotted_runs(self):
+        return ([(self.run_label(self.current, []), self.current)] if self.current else []) + self.overlay
+
+    def open_quarter_car(self):
+        if self.qc_dialog is None:
+            self.qc_dialog = QuarterCarDialog(self.plotted_runs, os.path.join(HERE, "quarter_car_inputs.json"), self)
+        else:
+            self.qc_dialog.recompute()
+        self.qc_dialog.show()
+        self.qc_dialog.raise_()
+        self.qc_dialog.activateWindow()
 
     def closeEvent(self, ev):
         self.w.emergency_stop()

@@ -55,6 +55,7 @@ Double-click `dyno_gui.bat`. The first time it installs PySide6 and matplotlib (
 | Test sweep | Name, speeds, a note, then **Run test sweep**. The progress bar counts the speeds; the damping plot fills in when it finishes. It uses the AFCO / Roehrig peak velocity layout: speed from 0 on the x axis, compression force above zero, rebound force below, with each run's compression and rebound slopes (N·s/m) in the legend. Files are saved in `runs` exactly as from the menu. |
 | Open a saved run... / Show files | Plot any earlier run folder again, or open the folder with its CSV, MATLAB table and plot. |
 | Compare with a saved run... / Clear comparison | Overlay up to 8 runs on the damping plot, one colour and marker each, like a clicker sweep on an AFCO sheet. A new sweep keeps the comparison runs on the plot. |
+| Quarter car: damping ratio and Bode... | Opens the quarter-car window (below): MICKSUS's four frequency-response plots for the RC car, using the runs on the damping plot. |
 | Log (bottom right) | Everything the dyno and the script report. |
 
 **Yellow note under the top bar:** the load cell ADC is running at a different rate than the sketch says (usually a stock HX711 at 10 samples/s with `HX711_SPS 80`). Everything still works on the measured rate; fix the sketch (or do the RATE pin change) when convenient. At 10 samples/s damping reads low above about 0.02 m/s.
@@ -64,6 +65,18 @@ Double-click `dyno_gui.bat`. The first time it installs PySide6 and matplotlib (
 **Practice without hardware:** pick "Simulator" in the port drop-down and press Connect. Everything works on a pretend shock (about 32 N·s/m compression, 46 N·s/m rebound), so a sweep should get close to those numbers. Nothing is sent to the board and the simulator never overwrites your calibration.
 
 If the window will not open, the black window behind it shows why (usually a missing package: run `py -m pip install pyside6 matplotlib`).
+
+### The quarter car window
+
+The experimental side of MICKSUS. Same 2-DOF quarter car as MICKSUS's ride/grip Bode view (`ride_freq.py`), same four plots (body acceleration, tire deflection, body motion, suspension travel), in SI so dyno numbers go straight in. It matches MICKSUS to 3e-9 (`tests/test_quarter_car.py`; run the checks with `py -m unittest`).
+
+- **Inputs:** total mass and front weight %, then per axle the unsprung mass per corner, spring rate at the shock, motion ratio and tire vertical rate. Metric or imperial; values are kept in `quarter_car_inputs.json`.
+- **Motion ratio = shock travel / wheel travel.** Move the wheel 10 mm and measure how much the shock shortens. Spring rate and damping at the wheel are the shock values times MR squared, so zeta changes in proportion to MR. Until you measure it, zeta is a guess.
+- **Damping:** every run on the damping plot (the last run plus any comparisons) becomes a band between its compression and rebound slopes, in that run's colour. With no run loaded it uses the damping typed in the window.
+- **Readout:** body mode and wheel hop (undamped), zeta in compression and rebound (on the sprung mode, as MICKSUS quotes it), the four poles as MATLAB's `damp()` lists them, seal friction as a share of the corner weight, and the road speeds at which evenly spaced bumps drive each mode.
+- **Frequency axis 0.5 to 150 Hz.** MICKSUS's Bode stops at 30 Hz, a Baja number; the buggy's measured tire rates put wheel hop near 45 Hz.
+- **Write MATLAB script...** saves a self-contained `.m` with these numbers that builds the transfer functions with `tf` and runs `bode`, `pzmap` and `step` (MATLAB Control System Toolbox, or Octave with the control package).
+- Total mass (1.6 kg), split (36 % front) and tire rates (6.53 / 6.867 N/mm) are the buggy's numbers. Unsprung mass, spring rate and motion ratio start as placeholders and the readout lists the ones still left.
 
 ### The text menu
 

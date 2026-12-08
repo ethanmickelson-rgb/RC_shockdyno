@@ -1,3 +1,4 @@
 runs/
 dyno_config.json
 __pycache__/
+quarter_car_inputs.json
